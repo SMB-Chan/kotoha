@@ -9,6 +9,7 @@
 //! 6. Clean input state machine (`state`)
 
 pub mod align;
+mod collocation;
 pub mod config;
 pub mod context;
 pub mod converter;
@@ -27,14 +28,16 @@ pub use converter::{
     Candidate, ContextHintReranker, Converter, NeuralReranker, NoopReranker, Segment,
 };
 pub use dict::{ConnectionMatrix, DictEntry, Dictionary, Pos};
-pub use kana::{ascii_to_fullwidth, hiragana_to_katakana, katakana_to_hiragana, to_halfwidth_katakana};
+pub use kana::{
+    ascii_to_fullwidth, hiragana_to_katakana, katakana_to_hiragana, to_halfwidth_katakana,
+};
 pub use learning::{CorrectionEvent, LearningMemory};
 pub use rewriter::{
-    append_smart_candidates, dynamic_candidates, dynamic_candidates_with_raw, eval_math_expr,
-    CivilDateTime,
+    CivilDateTime, append_smart_candidates, dynamic_candidates, dynamic_candidates_with_raw,
+    eval_math_expr,
 };
 pub use romaji::RomajiConverter;
 pub use state::{EngineOutput, ImeMode, ImeState, InputScriptMode, KeyEvent, SpecialKey};
 pub use zenz::{
-    build_zenz_prompt, sanitize_neural_output, CascadeZenz, ZenzClient, ZenzConfig, ZenzServer,
+    CascadeZenz, ZenzClient, ZenzConfig, ZenzServer, build_zenz_prompt, sanitize_neural_output,
 };

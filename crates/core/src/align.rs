@@ -7,7 +7,7 @@
 //! - Hallucinated trailing words (e.g. extra `である。`)
 //! - Computes exact Mozc lattice cost + final morpheme `right_id` for right-context scoring.
 
-use crate::dict::{connection_cost, ConnectionMatrix, Dictionary, Pos};
+use crate::dict::{ConnectionMatrix, Dictionary, Pos, connection_cost};
 
 /// Result of aligning a `reading` to a candidate `surface`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +197,8 @@ impl<'a> ReadingAligner<'a> {
                     for edge in &self.edges_at[r] {
                         let next_s = s + edge.surface_chars;
                         if next_s <= s_len && s_tail.starts_with(&edge.surface) {
-                            let tc = self.trans_cost(cur.last_pos, cur.last_rid, edge.pos, edge.lid);
+                            let tc =
+                                self.trans_cost(cur.last_pos, cur.last_rid, edge.pos, edge.lid);
                             let cand = Cell {
                                 unaligned: cur.unaligned,
                                 dropped_r: cur.dropped_r,
@@ -215,7 +216,11 @@ impl<'a> ReadingAligner<'a> {
 
                     // 2. Direct phonetic character identity (kana/katakana/width/punct).
                     if char_phonetic_eq(self.r_chars[r], s_chars[s]) {
-                        let step_cost = if is_punct_or_ascii(s_chars[s]) { 2500 } else { 5200 };
+                        let step_cost = if is_punct_or_ascii(s_chars[s]) {
+                            2500
+                        } else {
+                            5200
+                        };
                         let next_pos = if is_punct_or_ascii(s_chars[s]) {
                             Pos::Punct
                         } else {
@@ -422,8 +427,26 @@ fn is_punct_or_ascii(ch: char) -> bool {
     ch.is_ascii()
         || matches!(
             ch,
-            '、' | '。' | '，' | '．' | '・' | '（' | '）' | '「' | '」' | '『' | '』' | '【' | '】'
-                | '！' | '？' | '：' | '；' | 'ー' | '〜' | '　' | '…'
+            '、' | '。'
+                | '，'
+                | '．'
+                | '・'
+                | '（'
+                | '）'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '【'
+                | '】'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | 'ー'
+                | '〜'
+                | '　'
+                | '…'
         )
 }
 
@@ -539,7 +562,10 @@ fn match_numeral_reading_chars(r_tail: &str, digits: &str) -> Vec<usize> {
     let mut matched_all = true;
     for d in digits.chars() {
         let rest = &r_tail[consumed_bytes..];
-        if let Some(m) = single_digit_readings(d).iter().find(|&&r| rest.starts_with(r)) {
+        if let Some(m) = single_digit_readings(d)
+            .iter()
+            .find(|&&r| rest.starts_with(r))
+        {
             consumed_bytes += m.len();
         } else {
             matched_all = false;
@@ -723,7 +749,8 @@ mod tests {
         assert_eq!(a3.align("MI6").unwrap().unaligned_chars, 0);
         assert!(a3.align("MISIX").unwrap().unaligned_chars >= 1);
 
-        let dict_r = Dictionary::from_tsv_str("しえん\t支援\tnoun\t3000\nしあい\t試合\tnoun\t3000\n");
+        let dict_r =
+            Dictionary::from_tsv_str("しえん\t支援\tnoun\t3000\nしあい\t試合\tnoun\t3000\n");
         let a4 = ReadingAligner::new(&dict_r, None, "しえんじあい");
         assert_eq!(a4.align("支援試合").unwrap().unaligned_chars, 0);
     }

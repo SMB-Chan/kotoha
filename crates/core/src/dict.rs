@@ -145,7 +145,10 @@ impl ConnectionMatrix {
         if costs.len() < expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("expected {expected} connection entries, got {}", costs.len()),
+                format!(
+                    "expected {expected} connection entries, got {}",
+                    costs.len()
+                ),
             ));
         }
         Ok(Self { size, costs })
@@ -174,12 +177,18 @@ impl ConnectionMatrix {
     pub fn load_bin(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = fs::read(path)?;
         if bytes.len() < 12 || &bytes[..8] != b"LIMECONN" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid conn bin magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid conn bin magic",
+            ));
         }
         let size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let expected_entries = size * size;
         if bytes.len() < 12 + expected_entries * 2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated conn bin"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated conn bin",
+            ));
         }
         let mut costs = Vec::with_capacity(expected_entries);
         for chunk in bytes[12..12 + expected_entries * 2].chunks_exact(2) {
@@ -210,7 +219,11 @@ fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
     if s.is_empty() {
         return None;
     }
-    let (neg, digits) = if s[0] == b'-' { (true, &s[1..]) } else { (false, s) };
+    let (neg, digits) = if s[0] == b'-' {
+        (true, &s[1..])
+    } else {
+        (false, s)
+    };
     if digits.is_empty() {
         return None;
     }
@@ -269,7 +282,10 @@ impl Dictionary {
             .user_by_reading
             .entry(entry.reading.into_boxed_str())
             .or_default();
-        if let Some(existing) = slot.iter_mut().find(|e| e.surface.as_ref() == entry.surface) {
+        if let Some(existing) = slot
+            .iter_mut()
+            .find(|e| e.surface.as_ref() == entry.surface)
+        {
             existing.cost = existing.cost.min(entry.cost);
             existing.pos = entry.pos;
         } else {
@@ -300,8 +316,12 @@ impl Dictionary {
                 continue;
             }
             let mut parts = trimmed.split('\t');
-            let Some(reading) = parts.next() else { continue };
-            let Some(surface) = parts.next() else { continue };
+            let Some(reading) = parts.next() else {
+                continue;
+            };
+            let Some(surface) = parts.next() else {
+                continue;
+            };
             let pos = parts.next().map(Pos::from_label).unwrap_or(Pos::Noun);
             let cost = parts
                 .next()
@@ -330,7 +350,10 @@ impl Dictionary {
 
     /// Find the longest user-registered word (`>= 2` chars) occurring inside a longer `reading`,
     /// returning `(byte_start, byte_end, user_reading, user_surface)` for neural sentence fusion.
-    pub fn find_user_word_span<'a>(&'a self, reading: &str) -> Option<(usize, usize, &'a str, &'a str)> {
+    pub fn find_user_word_span<'a>(
+        &'a self,
+        reading: &str,
+    ) -> Option<(usize, usize, &'a str, &'a str)> {
         if self.user_by_reading.is_empty() {
             return None;
         }
@@ -369,8 +392,12 @@ impl Dictionary {
                 continue;
             }
             let mut parts = trimmed.split('\t');
-            let Some(reading) = parts.next() else { continue };
-            let Some(surface) = parts.next() else { continue };
+            let Some(reading) = parts.next() else {
+                continue;
+            };
+            let Some(surface) = parts.next() else {
+                continue;
+            };
             let pos = parts.next().map(Pos::from_label).unwrap_or(Pos::Other);
             let cost = parts
                 .next()
@@ -447,11 +474,7 @@ impl Dictionary {
         Ok(dict)
     }
 
-    fn load_mozc_file_into(
-        &mut self,
-        path: &Path,
-        id_map: &HashMap<u16, Pos>,
-    ) -> io::Result<()> {
+    fn load_mozc_file_into(&mut self, path: &Path, id_map: &HashMap<u16, Pos>) -> io::Result<()> {
         let reader = BufReader::new(File::open(path)?);
         for line in reader.lines() {
             let line = line?;
@@ -459,11 +482,21 @@ impl Dictionary {
                 continue;
             }
             let mut parts = line.split('\t');
-            let Some(reading) = parts.next() else { continue };
-            let Some(left_id_str) = parts.next() else { continue };
-            let Some(right_id_str) = parts.next() else { continue };
-            let Some(cost_str) = parts.next() else { continue };
-            let Some(surface) = parts.next() else { continue };
+            let Some(reading) = parts.next() else {
+                continue;
+            };
+            let Some(left_id_str) = parts.next() else {
+                continue;
+            };
+            let Some(right_id_str) = parts.next() else {
+                continue;
+            };
+            let Some(cost_str) = parts.next() else {
+                continue;
+            };
+            let Some(surface) = parts.next() else {
+                continue;
+            };
             if reading.is_empty() || surface.is_empty() {
                 continue;
             }
@@ -521,7 +554,10 @@ impl Dictionary {
         let mut hdr = [0u8; 16];
         r.read_exact(&mut hdr)?;
         if &hdr[..8] != b"LIMEDIC2" {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid dict bin magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid dict bin magic",
+            ));
         }
         let max_reading_bytes = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
         let num_readings = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
@@ -549,7 +585,9 @@ impl Dictionary {
                 str_buf.resize(slen, 0);
                 r.read_exact(&mut str_buf)?;
                 let surface = String::from_utf8(str_buf.clone())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 surface"))?
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 surface")
+                    })?
                     .into_boxed_str();
                 r.read_exact(&mut meta_buf)?;
                 entries.push(CompactEntry {

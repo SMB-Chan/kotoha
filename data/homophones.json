@@ -1,0 +1,18 @@
+[
+  {"context_text":"大学では心理学を","input":"センコウシタ","expected_output":["専攻した"]},
+  {"context_text":"来季の代表選手を","input":"センコウシタ","expected_output":["選考した"]},
+  {"context_text":"年賀状に家族の名前を","input":"カイタ","expected_output":["書いた"]},
+  {"context_text":"水彩で港の風景を","input":"カイタ","expected_output":["描いた"]},
+  {"context_text":"集合写真を","input":"トッタ","expected_output":["撮った"]},
+  {"context_text":"上司に連絡を","input":"トッタ","expected_output":["取った","とった"]},
+  {"context_text":"工場で新しい","input":"キカイヲミタ","expected_output":["機械を見た"]},
+  {"context_text":"海外で働く","input":"キカイヲエタ","expected_output":["機会を得た"]},
+  {"context_text":"投機による市場の","input":"カネツ","expected_output":["過熱"]},
+  {"context_text":"電子レンジで食品を","input":"カネツ","expected_output":["加熱"]},
+  {"context_text":"新人は","input":"ジャッカンニジュウイッサイ","expected_output":["弱冠二十一歳","弱冠21歳","弱冠２１歳"]},
+  {"context_text":"この案には","input":"ジャッカンノフアンガアル","expected_output":["若干の不安がある"]},
+  {"context_text":"新品の革靴を","input":"ハイタ","expected_output":["履いた"]},
+  {"context_text":"深く息を","input":"ハイタ","expected_output":["吐いた","はいた"]},
+  {"context_text":"歩いて川の","input":"ハシヲワタッタ","expected_output":["橋を渡った"]},
+  {"context_text":"食事の前に","input":"ハシヲナラベタ","expected_output":["箸を並べた"]}
+]

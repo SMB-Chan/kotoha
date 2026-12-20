@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::align::ReadingAligner;
-use crate::dict::{connection_cost, ConnectionMatrix, Dictionary, Pos};
+use crate::dict::{ConnectionMatrix, Dictionary, Pos, connection_cost};
 use crate::learning::LearningMemory;
 
 /// One converted segment (reading -> surface).
@@ -92,12 +92,32 @@ impl NeuralReranker for ContextHintReranker {
     ) {
         let cues: &[(&[&str], &str, i32)] = &[
             (&["かわ", "川", "わたる", "渡る"], "橋", -1200),
-            (&["しょくじ", "食事", "ごはん", "ご飯", "たべる", "食べる"], "箸", -1200),
-            (&["てがみ", "手紙", "かく", "書く", "いんさつ", "印刷"], "紙", -1200),
+            (
+                &["しょくじ", "食事", "ごはん", "ご飯", "たべる", "食べる"],
+                "箸",
+                -1200,
+            ),
+            (
+                &["てがみ", "手紙", "かく", "書く", "いんさつ", "印刷"],
+                "紙",
+                -1200,
+            ),
             (&["びようしつ", "美容室", "きる", "切る"], "髪", -1200),
-            (&["こうじょう", "工場", "うごかす", "動かす", "ぶひん", "部品"], "機械", -1200),
-            (&["えいご", "英語", "はなす", "話す", "つくる", "作る"], "機会", -1200),
-            (&["さーばー", "サーバー", "しすてむ", "システム"], "移行", -1200),
+            (
+                &["こうじょう", "工場", "うごかす", "動かす", "ぶひん", "部品"],
+                "機械",
+                -1200,
+            ),
+            (
+                &["えいご", "英語", "はなす", "話す", "つくる", "作る"],
+                "機会",
+                -1200,
+            ),
+            (
+                &["さーばー", "サーバー", "しすてむ", "システム"],
+                "移行",
+                -1200,
+            ),
             (&["どうが", "動画", "しゃしん", "写真"], "制作", -1200),
         ];
 
@@ -106,9 +126,11 @@ impl NeuralReranker for ContextHintReranker {
         for cand in candidates.iter_mut() {
             for (keywords, target_surface, delta) in cues {
                 if cand.surface.contains(target_surface)
-                    && keywords
-                        .iter()
-                        .any(|kw| left_context.contains(kw) || right_context.contains(kw) || reading.contains(kw))
+                    && keywords.iter().any(|kw| {
+                        left_context.contains(kw)
+                            || right_context.contains(kw)
+                            || reading.contains(kw)
+                    })
                 {
                     cand.score += *delta;
                 }
@@ -220,8 +242,13 @@ impl<R: NeuralReranker> Converter<R> {
         }
 
         // 3. Fallback to generic reranker (`NoopReranker`, `ContextHintReranker`, custom).
-        self.reranker
-            .rerank(reading, left_context, right_context, memory, &mut candidates);
+        self.reranker.rerank(
+            reading,
+            left_context,
+            right_context,
+            memory,
+            &mut candidates,
+        );
         self.promote_user_dictionary_candidates(
             reading,
             left_context,
@@ -255,7 +282,9 @@ impl<R: NeuralReranker> Converter<R> {
                 upsert_candidate(
                     candidates,
                     surf.to_string(),
-                    min_score.saturating_sub(25_000).saturating_add(idx as i32 * 50),
+                    min_score
+                        .saturating_sub(25_000)
+                        .saturating_add(idx as i32 * 50),
                 );
             }
             return;
@@ -278,9 +307,8 @@ impl<R: NeuralReranker> Converter<R> {
                 let right_surf = if right_part.is_empty() {
                     String::new()
                 } else {
-                    let mut ctx_for_right = String::with_capacity(
-                        left_context.len() + left_surf.len() + u_surf.len(),
-                    );
+                    let mut ctx_for_right =
+                        String::with_capacity(left_context.len() + left_surf.len() + u_surf.len());
                     ctx_for_right.push_str(left_context);
                     ctx_for_right.push_str(&left_surf);
                     ctx_for_right.push_str(u_surf);
@@ -325,7 +353,7 @@ impl<R: NeuralReranker> Converter<R> {
     fn fuse_neural_and_mozc(
         &self,
         reading: &str,
-        _left_context: &str,
+        left_context: &str,
         right_context: &str,
         memory: &LearningMemory,
         neural_cands: Vec<(String, f64)>,
@@ -349,18 +377,21 @@ impl<R: NeuralReranker> Converter<R> {
             cand.score = base_anchor.saturating_add(6_500).saturating_add(rel);
         }
 
-        let mut raw_scored: Vec<(String, i32, Option<i32>)> = Vec::with_capacity(neural_cands.len());
+        let mut raw_scored: Vec<(String, i32, Option<i32>)> =
+            Vec::with_capacity(neural_cands.len());
         let mut best_rc_trans = i32::MAX;
 
         for (surface, lp) in neural_cands {
             let neural_nll = ((best_lp - lp).max(0.0) * 1000.0).round() as i32;
-            let (phonetic_pen, mozc_tiebreak, rc_trans) = if let Some(al) = aligner.align(&surface) {
+            let (phonetic_pen, mozc_tiebreak, rc_trans) = if let Some(al) = aligner.align(&surface)
+            {
                 let p_pen = (al.unaligned_chars as i32) * 2_600
                     + (al.dropped_reading_chars as i32) * 1_200
                     + (al.extra_surface_chars as i32) * 800;
                 let m_delta = (al.lattice_cost - best_mozc_cost).max(0);
                 let m_tie = (m_delta / 12).min(1_200);
-                let rc = self.best_right_boundary_cost(al.last_pos, al.last_right_id, &right_targets);
+                let rc =
+                    self.best_right_boundary_cost(al.last_pos, al.last_right_id, &right_targets);
                 if let Some(rc_val) = rc {
                     best_rc_trans = best_rc_trans.min(rc_val);
                 }
@@ -379,13 +410,30 @@ impl<R: NeuralReranker> Converter<R> {
             .into_iter()
             .map(|(surface, fused, rc_trans)| {
                 let rc_pen = match rc_trans {
-                    Some(rc) if best_rc_trans < i32::MAX => ((rc - best_rc_trans).max(0) / 6).min(900),
+                    Some(rc) if best_rc_trans < i32::MAX => {
+                        ((rc - best_rc_trans).max(0) / 6).min(900)
+                    }
                     _ => 0,
                 };
                 (surface, fused.saturating_add(rc_pen))
             })
             .collect();
 
+        // Prefer consistent terminology only when the best hypothesis already
+        // contains the same compound and a close alternative repeats it.
+        if let Some((best, _)) = scored_neural.iter().min_by_key(|(_, score)| *score) {
+            let terms: HashSet<_> = kanji_pairs(best).collect();
+            for (surface, score) in &mut scored_neural {
+                let mut seen = HashSet::new();
+                if kanji_pairs(surface).any(|pair| terms.contains(&pair) && !seen.insert(pair)) {
+                    *score = score.saturating_sub(2_000);
+                }
+            }
+        }
+
+        crate::collocation::rerank(&mut scored_neural, left_context, right_context, |alt| {
+            aligner.align(alt).is_some_and(|a| a.unaligned_chars == 0)
+        });
         scored_neural.sort_by_key(|(_, s)| *s);
 
         // Apply word-level learned corrections (`nagamochi-v1`-inspired) on top of the best
@@ -468,7 +516,8 @@ impl<R: NeuralReranker> Converter<R> {
             let right_surf = if right_part.is_empty() {
                 String::new()
             } else {
-                let mut ctx = String::with_capacity(left_context.len() + left_surf.len() + u_surf.len());
+                let mut ctx =
+                    String::with_capacity(left_context.len() + left_surf.len() + u_surf.len());
                 ctx.push_str(left_context);
                 ctx.push_str(&left_surf);
                 ctx.push_str(u_surf);
@@ -551,41 +600,55 @@ impl<R: NeuralReranker> Converter<R> {
         boundaries.push(reading.len());
         let n = boundaries.len() - 1;
 
-        // State tuple: (total_cost, last_pos, last_right_id, segments)
-        let mut states: Vec<Vec<(i32, Pos, u16, Vec<Segment>)>> = vec![Vec::new(); n + 1];
-        states[0].push((0, Pos::Bos, 0, Vec::new()));
+        // Store each dictionary edge once. Only survivors of beam pruning
+        // need a backpointer in the arena, regardless of how many edges follow.
+        #[derive(Clone, Copy)]
+        struct Path {
+            cost: i32,
+            right_id: u16,
+            edge: usize,
+            parent: Option<usize>,
+        }
+        let mut edges = Vec::<Segment>::new();
+        let mut paths = Vec::<Path>::new();
+        let mut states = vec![Vec::<Path>::new(); n + 1];
 
         let max_per_prefix = if self.conn.is_some() { 24 } else { 16 };
         let bucket_cap = beam * 3;
 
-        for i in 0..n {
-            if states[i].is_empty() {
-                continue;
+        // Prune once all incoming paths are known. Stable sorting retains
+        // the original beam order for equal scores.
+        let prune = |bucket: &mut Vec<Path>| {
+            if bucket.len() > bucket_cap {
+                bucket.sort_by_key(|p| p.cost);
+                bucket.truncate(bucket_cap);
             }
+        };
+
+        for i in 0..n {
             let start_byte = boundaries[i];
             let suffix = &reading[start_byte..];
 
-            let mut edges: Vec<(usize, u16, u16, Segment)> = Vec::new();
+            let mut outgoing = Vec::new();
 
             // Dictionary entries matching a prefix starting at `start_byte`.
-            self.dict
-                .common_prefix_visit_full(suffix, max_per_prefix, |r, s, pos, lid, rid, cost| {
+            self.dict.common_prefix_visit_full(
+                suffix,
+                max_per_prefix,
+                |r, s, pos, lid, rid, cost| {
                     let end_byte = start_byte + r.len();
                     if let Ok(end_idx) = boundaries.binary_search(&end_byte) {
                         let adj = memory.cost_adjustment(r, s);
-                        edges.push((
-                            end_idx,
-                            lid,
-                            rid,
-                            Segment {
-                                reading: r.to_string(),
-                                surface: s.to_string(),
-                                pos,
-                                cost: cost + adj,
-                            },
-                        ));
+                        outgoing.push((end_idx, lid, rid, edges.len()));
+                        edges.push(Segment {
+                            reading: r.to_string(),
+                            surface: s.to_string(),
+                            pos,
+                            cost: cost + adj,
+                        });
                     }
-                });
+                },
+            );
 
             // Always allow single-char passthrough fallback (low cost for punctuation/ASCII/digits).
             let end_byte = boundaries[i + 1];
@@ -596,50 +659,61 @@ impl<R: NeuralReranker> Converter<R> {
             } else {
                 (Pos::Other, 11000)
             };
-            edges.push((
-                i + 1,
-                0,
-                0,
-                Segment {
-                    reading: ch_str.to_string(),
-                    surface: ch_str.to_string(),
-                    pos: fallback_pos,
-                    cost: fallback_cost,
-                },
-            ));
+            outgoing.push((i + 1, 0, 0, edges.len()));
+            edges.push(Segment {
+                reading: ch_str.to_owned(),
+                surface: ch_str.to_owned(),
+                pos: fallback_pos,
+                cost: fallback_cost,
+            });
 
-            let current = std::mem::take(&mut states[i]);
-            for (prev_cost, prev_pos, prev_rid, prev_segs) in current {
-                for &(end_idx, lid, rid, ref seg) in &edges {
-                    let mut next_segs = prev_segs.clone();
-                    let tcost = self.trans_cost(prev_pos, prev_rid, seg.pos, lid);
-                    let total = prev_cost + tcost + seg.cost;
-                    next_segs.push(seg.clone());
-                    states[end_idx].push((total, seg.pos, rid, next_segs));
+            let mut current = std::mem::take(&mut states[i]);
+            prune(&mut current);
+            let mut extend = |parent, cost, pos, right_id| {
+                for &(end, lid, rid, edge) in &outgoing {
+                    let seg = &edges[edge];
+                    let transition = self.trans_cost(pos, right_id, seg.pos, lid);
+                    states[end].push(Path {
+                        cost: cost + transition + seg.cost,
+                        right_id: rid,
+                        edge,
+                        parent,
+                    });
                 }
+            };
+            if i == 0 {
+                extend(None, 0, Pos::Bos, 0);
             }
-
-            // Keep top distinct-surface candidates per forward bucket to preserve N-best diversity.
-            for bucket in states.iter_mut().skip(i + 1) {
-                if bucket.len() > bucket_cap {
-                    bucket.sort_by_key(|(c, _, _, _)| *c);
-                    bucket.truncate(bucket_cap);
-                }
+            for path in current {
+                extend(
+                    Some(paths.len()),
+                    path.cost,
+                    edges[path.edge].pos,
+                    path.right_id,
+                );
+                paths.push(path);
             }
         }
 
-        let mut results: Vec<Candidate> = states[n]
-            .drain(..)
-            .map(|(cost, last_pos, last_rid, segs)| {
-                let surface: String = segs.iter().map(|s| s.surface.as_str()).collect();
-                let eos = self.trans_cost(last_pos, last_rid, Pos::Eos, 0);
-                Candidate {
-                    surface,
-                    segments: segs,
-                    score: cost + eos,
-                }
-            })
-            .collect();
+        let mut finals = std::mem::take(&mut states[n]);
+        prune(&mut finals);
+        let mut results = Vec::with_capacity(finals.len());
+        for path in finals {
+            let eos = self.trans_cost(edges[path.edge].pos, path.right_id, Pos::Eos, 0);
+            let mut segments = vec![edges[path.edge].clone()];
+            let mut parent = path.parent;
+            while let Some(index) = parent {
+                let prev = paths[index];
+                segments.push(edges[prev.edge].clone());
+                parent = prev.parent;
+            }
+            segments.reverse();
+            results.push(Candidate {
+                surface: segments.iter().map(|s| s.surface.as_str()).collect(),
+                segments,
+                score: path.cost + eos,
+            });
+        }
 
         results.sort_by_key(|c| c.score);
         dedup_preserve_order(&mut results);
@@ -652,6 +726,12 @@ impl<R: NeuralReranker> Converter<R> {
 fn dedup_preserve_order(candidates: &mut Vec<Candidate>) {
     let mut seen = HashSet::with_capacity(candidates.len());
     candidates.retain(|c| seen.insert(c.surface.clone()));
+}
+
+fn kanji_pairs(text: &str) -> impl Iterator<Item = (char, char)> + '_ {
+    text.chars()
+        .zip(text.chars().skip(1))
+        .filter(|&(a, b)| ('一'..='龯').contains(&a) && ('一'..='龯').contains(&b) && a != b)
 }
 
 fn upsert_candidate(candidates: &mut Vec<Candidate>, surface: String, score: i32) {
@@ -670,8 +750,25 @@ fn is_passthrough_punct_or_ascii(ch: char) -> bool {
     ch.is_ascii()
         || matches!(
             ch,
-            '、' | '。' | '，' | '．' | '・' | '（' | '）' | '「' | '」' | '『' | '』' | '【' | '】'
-                | '！' | '？' | '：' | '；' | 'ー' | '〜' | '　'
+            '、' | '。'
+                | '，'
+                | '．'
+                | '・'
+                | '（'
+                | '）'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '【'
+                | '】'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | 'ー'
+                | '〜'
+                | '　'
         )
 }
 
@@ -701,7 +798,10 @@ mod tests {
         );
         let conv = Converter::new(dict, NoopReranker);
         let mem = LearningMemory::default();
-        assert_eq!(conv.split_clauses("はしをわたる", &mem), vec!["はしを", "わたる"]);
+        assert_eq!(
+            conv.split_clauses("はしをわたる", &mem),
+            vec!["はしを", "わたる"]
+        );
     }
 
     struct MockNeural(Vec<(String, f64)>);
@@ -719,6 +819,74 @@ mod tests {
         fn live_draft(&self, _: &str, _: &str, _: &LearningMemory) -> Option<String> {
             self.0.first().map(|(s, _)| s.clone())
         }
+    }
+
+    #[test]
+    fn contextual_variant_requires_phonetic_coverage_and_respects_learning() {
+        let dict = Dictionary::from_tsv_str("かねつ\t加熱\tnoun\t3000\nかねつ\t過熱\tnoun\t3600\n");
+        let conv = Converter::new(dict, MockNeural(vec![("加熱".into(), -0.2)]));
+        let mut mem = LearningMemory::default();
+        let variants = conv.convert("かねつ", "競争の", "", &mem, 5);
+        assert_eq!(variants[0].surface, "過熱");
+        assert!(variants.iter().any(|c| c.surface == "加熱"));
+        assert_eq!(
+            conv.convert("かねつ", "材料を", "", &mem, 5)[0].surface,
+            "加熱"
+        );
+        assert!(
+            !conv
+                .convert("ねつ", "競争の", "", &mem, 5)
+                .iter()
+                .any(|c| c.surface == "過熱")
+        );
+        mem.record_correction("かねつ", "過熱", "加熱");
+        assert_eq!(
+            conv.convert("かねつ", "競争の", "", &mem, 5)[0].surface,
+            "加熱"
+        );
+    }
+
+    #[test]
+    fn beam_backtracking_keeps_ties_and_reconstructs_long_segments() {
+        let dict =
+            Dictionary::from_tsv_str("あ\t亜\tnoun\t100\nあ\t阿\tnoun\t100\nい\t伊\tnoun\t100\n");
+        let conv = Converter::new(dict, NoopReranker);
+        let input = format!("あ{}。", "い".repeat(72));
+        let candidates = conv.convert(&input, "", "", &LearningMemory::default(), 2);
+        assert_eq!(candidates.len(), 2);
+        for (candidate, initial) in candidates.iter().zip(['亜', '阿']) {
+            assert_eq!(candidate.surface, format!("{initial}{}。", "伊".repeat(72)));
+            assert_eq!(
+                candidate
+                    .segments
+                    .iter()
+                    .map(|s| s.reading.as_str())
+                    .collect::<String>(),
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn consistent_compounds_break_close_homophone_ties() {
+        let dict = Dictionary::from_tsv_str(
+            "こうしょう\t交渉\tnoun\t3000\nこうしょう\t高尚\tnoun\t3000\nと\tと\tparticle\t1500\n",
+        );
+        let conv = Converter::new(
+            dict,
+            MockNeural(vec![
+                ("高尚と交渉".into(), -1.0),
+                ("交渉と交渉".into(), -1.5),
+            ]),
+        );
+        let cands = conv.convert(
+            "こうしょうとこうしょう",
+            "",
+            "",
+            &LearningMemory::default(),
+            5,
+        );
+        assert_eq!(cands[0].surface, "交渉と交渉");
     }
 
     #[test]
@@ -746,7 +914,10 @@ mod tests {
         // Sentence containing user word fuses cleanly (`Kotohaを使う`).
         let sent = conv.convert("ことはをつかう", "", "", &mem, 5);
         assert_eq!(sent[0].surface, "Kotohaを使う");
-        assert_eq!(conv.live_draft("ことは", "", &mem).as_deref(), Some("Kotoha"));
+        assert_eq!(
+            conv.live_draft("ことは", "", &mem).as_deref(),
+            Some("Kotoha")
+        );
     }
 
     #[test]
@@ -755,10 +926,7 @@ mod tests {
             "はし\t橋\tnoun\t3000\nはし\t走る\tverb\t3000\nを\tを\tparticle\t1500\n",
         );
         // Tie between Noun (`橋`) and Verb (`走る`) right before particle `を` (`Noun -> Particle` cost 50 vs `Verb -> Particle` cost 200).
-        let neural = MockNeural(vec![
-            ("走る".to_string(), -2.0),
-            ("橋".to_string(), -2.01),
-        ]);
+        let neural = MockNeural(vec![("走る".to_string(), -2.0), ("橋".to_string(), -2.01)]);
         let conv = Converter::new(dict, neural);
         let mem = LearningMemory::default();
         let cands = conv.convert("はし", "", "を渡る", &mem, 5);

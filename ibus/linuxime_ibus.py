@@ -110,7 +110,7 @@ class DaemonClient:
         self.rfile = s.makefile("r", encoding="utf-8")
 
     def request(self, payload: dict):
-        # Retry once cleanly on reconnect so daemon restarts drop zero keystrokes.
+        # Reconnect on failure, but never replay a key after a response timeout.
         for _attempt in range(2):
             try:
                 self._ensure_connected()
@@ -120,6 +120,9 @@ class DaemonClient:
                 if not line:
                     raise ConnectionError("EOF from linuxime-daemon")
                 return json.loads(line)
+            except TimeoutError:
+                self.close()
+                return None
             except Exception:
                 self.close()
         return None

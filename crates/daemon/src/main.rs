@@ -8,7 +8,8 @@
 //! - Fast binary cache (`LIMEDIC1` / `LIMECONN`, ~0.30s load for 1.26M entries + 7.13M costs).
 //! - Per-window session isolation (`Direct`/`Hiragana` mode + `ContextBuffer`) with zero RAM copy.
 
-use std::collections::HashMap;
+use linuxime_core::state::InputSession;
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -21,113 +22,42 @@ use std::time::{Duration, Instant};
 
 use linuxime_core::zenz::{extract_json_string_field, json_escape};
 use linuxime_core::{
-    CascadeZenz, Config, ConnectionMatrix, ContextBuffer, Converter, DictEntry, Dictionary,
-    EngineOutput, ImeState, InputScriptMode, KeyEvent, LearningMemory, NeuralReranker, Pos,
-    SpecialKey, ZenzClient, ZenzServer,
+    Config, ConnectionMatrix, Converter, DictEntry, Dictionary, EngineOutput, ImeState,
+    InputScriptMode, KeyEvent, LearningMemory, NeuralReranker, Pos, SpecialKey, ZenzServer,
 };
 
-enum BackendReranker {
-    Single(ZenzClient),
-    Cascade(CascadeZenz),
-}
-
-impl NeuralReranker for BackendReranker {
-    fn rerank(
-        &self,
-        reading: &str,
-        left_context: &str,
-        right_context: &str,
-        memory: &LearningMemory,
-        candidates: &mut [linuxime_core::Candidate],
-    ) {
-        match self {
-            BackendReranker::Single(c) => {
-                c.rerank(reading, left_context, right_context, memory, candidates)
-            }
-            BackendReranker::Cascade(c) => {
-                c.rerank(reading, left_context, right_context, memory, candidates)
-            }
-        }
-    }
-
-    fn generate_neural_candidates(
-        &self,
-        reading: &str,
-        left_context: &str,
-        right_context: &str,
-        memory: &LearningMemory,
-    ) -> Option<Vec<(String, f64)>> {
-        match self {
-            BackendReranker::Single(c) => {
-                c.generate_neural_candidates(reading, left_context, right_context, memory)
-            }
-            BackendReranker::Cascade(c) => {
-                c.generate_neural_candidates(reading, left_context, right_context, memory)
-            }
-        }
-    }
-
-    fn live_draft(
-        &self,
-        reading: &str,
-        left_context: &str,
-        memory: &LearningMemory,
-    ) -> Option<String> {
-        match self {
-            BackendReranker::Single(c) => c.live_draft(reading, left_context, memory),
-            BackendReranker::Cascade(c) => c.live_draft(reading, left_context, memory),
-        }
-    }
-}
-
-struct SavedSession {
-    context: ContextBuffer,
-    script_mode: InputScriptMode,
-}
+mod inference;
+use inference::BackendReranker;
 
 struct SessionManager {
     active_id: String,
-    saved: HashMap<String, SavedSession>,
+    saved: VecDeque<(String, InputSession)>,
 }
 
 impl SessionManager {
     fn new() -> Self {
         Self {
-            active_id: "default".to_string(),
-            saved: HashMap::new(),
+            active_id: "default".into(),
+            saved: VecDeque::new(),
         }
     }
 
-    /// Switch per-window context and input mode (`あ` vs `A`) cleanly with zero RAM duplication.
-    fn activate(&mut self, session_id: &str, ime: &mut ImeState<BackendReranker>) {
+    fn activate<R: NeuralReranker>(&mut self, session_id: &str, ime: &mut ImeState<R>) {
         if session_id.is_empty() || session_id == self.active_id {
             return;
         }
-        ime.clear_preedit_only();
-        let outgoing_ctx = std::mem::take(&mut ime.context);
-        let outgoing_mode = ime.script_mode();
-        self.saved.insert(
-            self.active_id.clone(),
-            SavedSession {
-                context: outgoing_ctx,
-                script_mode: outgoing_mode,
-            },
-        );
+        let next = self
+            .saved
+            .iter()
+            .position(|(id, _)| id == session_id)
+            .and_then(|i| self.saved.remove(i))
+            .map(|(_, session)| session)
+            .unwrap_or_default();
+        let previous = std::mem::replace(&mut self.active_id, session_id.to_owned());
+        self.saved.push_back((previous, ime.exchange_session(next)));
         if self.saved.len() > 64 {
-            if let Some(oldest_key) = self.saved.keys().next().cloned() {
-                if oldest_key != session_id {
-                    self.saved.remove(&oldest_key);
-                }
-            }
+            self.saved.pop_front();
         }
-        if let Some(restored) = self.saved.remove(session_id) {
-            ime.context = restored.context;
-            ime.set_script_mode(restored.script_mode);
-        } else {
-            ime.context = ContextBuffer::default();
-            ime.set_script_mode(InputScriptMode::Hiragana);
-        }
-        self.active_id = session_id.to_string();
     }
 }
 
@@ -206,14 +136,95 @@ fn format_output_json(out: &EngineOutput) -> String {
 
 fn process_request_line(
     trimmed: &str,
-    state: &mut DaemonState,
+    shared: &Mutex<DaemonState>,
     shutdown_flag: &AtomicBool,
 ) -> (String, bool) {
+    let op = extract_json_string_field(trimmed, "op").unwrap_or_default();
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
     if let Some(sid) = extract_json_string_field(trimmed, "session") {
         state.sessions.activate(&sid, &mut state.ime);
     }
-    let op = extract_json_string_field(trimmed, "op").unwrap_or_default();
-    match op.as_str() {
+    let draft_key = (op == "key")
+        .then(|| extract_json_string_field(trimmed, "char"))
+        .flatten()
+        .and_then(|s| s.chars().next());
+    let conversion = match op.as_str() {
+        "key" => draft_key
+            .and_then(|ch| state.ime.next_draft_reading(ch))
+            .map(|r| (r, state.ime.context.left_context().to_owned())),
+        "special"
+            if matches!(
+                extract_json_string_field(trimmed, "key").as_deref(),
+                Some("Space" | "Tab")
+            ) =>
+        {
+            state
+                .ime
+                .conversion_reading()
+                .map(|r| (r, state.ime.context.left_context().to_owned()))
+        }
+        "convert_preview" => Some((
+            extract_json_string_field(trimmed, "reading").unwrap_or_default(),
+            extract_json_string_field(trimmed, "context").unwrap_or_default(),
+        )),
+        _ => None,
+    };
+    let started = Instant::now();
+    if let Some((reading, left)) = conversion.filter(|(r, _)| {
+        !r.is_empty()
+            && !state
+                .ime
+                .memory
+                .recent_corrections(16)
+                .iter()
+                .any(|ev| ev.reading == *r)
+    }) {
+        let sid = state.sessions.active_id.clone();
+        let backend = &state.ime.converter.reranker;
+        let worker = if op == "key" {
+            &backend.fast
+        } else {
+            &backend.accurate
+        }
+        .clone();
+        drop(guard);
+        let prepared = worker.prepare(reading, left, op == "key");
+        guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        if op != "convert_preview" {
+            state.sessions.activate(&sid, &mut state.ime);
+            let current = match draft_key {
+                Some(ch) => state.ime.next_draft_reading(ch),
+                None => state.ime.conversion_reading(),
+            };
+            if current.as_ref() != Some(&prepared.reading)
+                || state.ime.context.left_context() != prepared.left
+            {
+                return (
+                    "{\"ok\":false,\"error\":\"stale conversion\"}\n".into(),
+                    false,
+                );
+            }
+        }
+        state.ime.converter.reranker.prepared = Some(prepared);
+    }
+    // Share one budget across all supplementary lookups (including split user words).
+    guard.ime.converter.reranker.deadline =
+        Instant::now() + Duration::from_millis(if op == "key" { 45 } else { 150 });
+    let output = dispatch(trimmed, &op, &mut guard, shutdown_flag, started);
+    guard.ime.converter.reranker.prepared = None;
+    output
+}
+
+fn dispatch(
+    trimmed: &str,
+    op: &str,
+    state: &mut DaemonState,
+    shutdown_flag: &AtomicBool,
+    started: Instant,
+) -> (String, bool) {
+    match op {
         "ping" => ("{\"ok\":true,\"pong\":true}\n".to_string(), false),
         "status" => (
             format!(
@@ -295,7 +306,7 @@ fn process_request_line(
         "convert_preview" => {
             let ctx = extract_json_string_field(trimmed, "context").unwrap_or_default();
             let reading = extract_json_string_field(trimmed, "reading").unwrap_or_default();
-            let t0 = Instant::now();
+            let t0 = started;
             let cands = state
                 .ime
                 .converter
@@ -386,7 +397,10 @@ fn process_request_line(
                 }
                 (format_output_json(&out), false)
             } else {
-                ("{\"ok\":false,\"error\":\"missing char\"}\n".to_string(), false)
+                (
+                    "{\"ok\":false,\"error\":\"missing char\"}\n".to_string(),
+                    false,
+                )
             }
         }
         "special" => {
@@ -441,7 +455,10 @@ fn process_request_line(
             }
             (format_output_json(&out), false)
         }
-        _ => ("{\"ok\":false,\"error\":\"unknown op\"}\n".to_string(), false),
+        _ => (
+            "{\"ok\":false,\"error\":\"unknown op\"}\n".to_string(),
+            false,
+        ),
     }
 }
 
@@ -462,10 +479,7 @@ fn handle_client_thread(
         if trimmed.is_empty() {
             continue;
         }
-        let (resp, should_shutdown) = {
-            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-            process_request_line(trimmed, &mut guard, &shutdown_flag)
-        };
+        let (resp, should_shutdown) = process_request_line(trimmed, &shared, &shutdown_flag);
         if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
             break;
         }
@@ -477,7 +491,10 @@ fn handle_client_thread(
     }
 }
 
-fn load_dict_and_conn(mozc_dir: &Path, user_dict_path: &Path) -> (Dictionary, Option<Arc<ConnectionMatrix>>) {
+fn load_dict_and_conn(
+    mozc_dir: &Path,
+    user_dict_path: &Path,
+) -> (Dictionary, Option<Arc<ConnectionMatrix>>) {
     let dict_bin = mozc_dir.join(".linuxime_dict.bin");
     let mut dict = if dict_bin.exists() {
         Dictionary::load_bin(&dict_bin).unwrap_or_else(|_| {
@@ -538,28 +555,75 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => { socket_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--memory" if i + 1 < args.len() => { memory_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--user-dict" if i + 1 < args.len() => { user_dict_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--config" if i + 1 < args.len() => { config_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--mozc" if i + 1 < args.len() => { mozc_dir = PathBuf::from(&args[i + 1]); i += 2; }
-            "--model" if i + 1 < args.len() => { model_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--fast-model" if i + 1 < args.len() => { fast_model_path = PathBuf::from(&args[i + 1]); i += 2; }
-            "--llama-bin" if i + 1 < args.len() => { llama_bin = PathBuf::from(&args[i + 1]); i += 2; }
-            "--llama-lib" if i + 1 < args.len() => { llama_lib = PathBuf::from(&args[i + 1]); i += 2; }
-            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(18089); i += 2; }
-            "--fast-port" if i + 1 < args.len() => { fast_port = args[i + 1].parse().unwrap_or(18090); i += 2; }
-            "--threads" if i + 1 < args.len() => { threads_override = args[i + 1].parse().ok(); i += 2; }
-            "--no-live" => { live_override = Some(false); i += 1; }
-            "--single-model" => { disable_fast = true; i += 1; }
-            _ => { i += 1; }
+            "--socket" if i + 1 < args.len() => {
+                socket_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--memory" if i + 1 < args.len() => {
+                memory_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--user-dict" if i + 1 < args.len() => {
+                user_dict_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--mozc" if i + 1 < args.len() => {
+                mozc_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--model" if i + 1 < args.len() => {
+                model_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--fast-model" if i + 1 < args.len() => {
+                fast_model_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--llama-bin" if i + 1 < args.len() => {
+                llama_bin = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--llama-lib" if i + 1 < args.len() => {
+                llama_lib = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(18089);
+                i += 2;
+            }
+            "--fast-port" if i + 1 < args.len() => {
+                fast_port = args[i + 1].parse().unwrap_or(18090);
+                i += 2;
+            }
+            "--threads" if i + 1 < args.len() => {
+                threads_override = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--no-live" => {
+                live_override = Some(false);
+                i += 1;
+            }
+            "--single-model" => {
+                disable_fast = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
 
     let mut config = if config_path.exists() {
         match Config::load(&config_path) {
             Ok(c) => {
-                eprintln!("[linuxime-daemon] Loaded config from {}", config_path.display());
+                eprintln!(
+                    "[linuxime-daemon] Loaded config from {}",
+                    config_path.display()
+                );
                 c
             }
             Err(e) => {
@@ -587,29 +651,31 @@ fn main() {
         t0.elapsed().as_secs_f64()
     );
 
-    let main_server = ZenzServer::spawn(&llama_bin, &llama_lib, &model_path, port, threads)
+    let mut main_server = ZenzServer::spawn(&llama_bin, &llama_lib, &model_path, port, threads)
         .expect("failed to start main llama-server");
     eprintln!(
         "[linuxime-daemon] Main model ({}) ready on port {port} (threads={threads})",
         model_path.display()
     );
 
+    main_server.config.timeout = Duration::from_millis(1500);
     let main_client = main_server
         .client()
         .with_branching(config.max_branches, config.branch_margin);
 
     let (_fast_guard, backend, is_cascade) = if !disable_fast && fast_model_path.exists() {
-        let fast_server =
+        let mut fast_server =
             ZenzServer::spawn(&llama_bin, &llama_lib, &fast_model_path, fast_port, threads)
                 .expect("failed to start fast llama-server");
         eprintln!(
             "[linuxime-daemon] Fast live-draft model ({}) ready on port {fast_port} (CascadeZenz enabled)",
             fast_model_path.display()
         );
-        let cascade = CascadeZenz::new(fast_server.client(), main_client);
-        (Some(fast_server), BackendReranker::Cascade(cascade), true)
+        fast_server.config.timeout = Duration::from_millis(300);
+        let backend = BackendReranker::new(main_client, Some(fast_server.client()));
+        (Some(fast_server), backend, true)
     } else {
-        (None, BackendReranker::Single(main_client), false)
+        (None, BackendReranker::new(main_client, None), false)
     };
 
     let mut conv = Converter::new(dict, backend);
@@ -674,4 +740,60 @@ fn main() {
 
     let _ = fs::remove_file(&socket_path);
     eprintln!("[linuxime-daemon] Shutdown complete.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linuxime_core::NoopReranker;
+
+    #[test]
+    fn sessions_isolate_deletion_correction_and_composition() {
+        let mut ime = ImeState::new(Converter::new(Dictionary::new(), NoopReranker));
+        let mut sessions = SessionManager::new();
+        let special = KeyEvent::Special;
+        sessions.activate("one", &mut ime);
+        ime.handle_key(KeyEvent::Char('a'));
+        ime.handle_key(special(SpecialKey::Enter));
+        sessions.activate("two", &mut ime);
+        assert_eq!(
+            ime.handle_key(special(SpecialKey::Reconvert))
+                .delete_surrounding,
+            None
+        );
+        assert_eq!(ime.context.left_context(), "");
+        ime.handle_key(KeyEvent::Char('k'));
+        sessions.activate("one", &mut ime);
+        assert_eq!(
+            ime.handle_key(special(SpecialKey::Reconvert))
+                .delete_surrounding,
+            Some((-1, 1))
+        );
+        sessions.activate("two", &mut ime);
+        assert_eq!(ime.handle_key(KeyEvent::Char('a')).preedit, "か");
+        ime.handle_key(special(SpecialKey::Enter));
+        ime.reset();
+        assert_eq!(
+            ime.handle_key(special(SpecialKey::Reconvert))
+                .delete_surrounding,
+            None
+        );
+        assert_eq!(ime.context.left_context(), "");
+        sessions.activate("one", &mut ime);
+        assert!(ime.handle_key(special(SpecialKey::Enter)).commit.is_some());
+    }
+
+    #[test]
+    fn recently_restored_sessions_survive_eviction() {
+        let mut ime = ImeState::new(Converter::new(Dictionary::new(), NoopReranker));
+        let mut sessions = SessionManager::new();
+        for i in 0..65 {
+            sessions.activate(&i.to_string(), &mut ime);
+        }
+        sessions.activate("0", &mut ime);
+        sessions.activate("65", &mut ime);
+        assert_eq!(sessions.saved.len(), 64);
+        assert!(sessions.saved.iter().any(|(id, _)| id == "0"));
+        assert!(!sessions.saved.iter().any(|(id, _)| id == "1"));
+    }
 }

@@ -22,6 +22,7 @@ pub struct ContextBuffer {
     app_selected: Option<String>,
     /// Signed `(offset_chars, len_chars)` of the active selection relative to cursor.
     app_selected_span: Option<(i32, u32)>,
+    selection_too_long: bool,
     /// Fallback history maintained internally by the IME across commits.
     ime_history: String,
     /// Maximum byte length retained in `ime_history`.
@@ -41,6 +42,7 @@ impl ContextBuffer {
             app_right: None,
             app_selected: None,
             app_selected_span: None,
+            selection_too_long: false,
             ime_history: String::new(),
             max_history_bytes,
         }
@@ -61,14 +63,24 @@ impl ContextBuffer {
         cursor_byte: usize,
         anchor_byte: usize,
     ) {
-        let truncated = safe_prefix_bytes(text, WAYLAND_SURROUNDING_LIMIT_BYTES);
-        let c = clamp_to_char_boundary(truncated, cursor_byte);
-        let a = clamp_to_char_boundary(truncated, anchor_byte);
-        let (sel_start, sel_end) = if c <= a { (c, a) } else { (a, c) };
+        let c = clamp_to_char_boundary(text, cursor_byte);
+        let a = clamp_to_char_boundary(text, anchor_byte);
+        let (start, end) = (c.min(a), c.max(a));
+        // Never expose a partial selection as a deletion target.
+        self.selection_too_long = end - start > WAYLAND_SURROUNDING_LIMIT_BYTES;
+        let sel = if self.selection_too_long {
+            ""
+        } else {
+            &text[start..end]
+        };
 
-        let left = &truncated[..sel_start];
-        let sel = &truncated[sel_start..sel_end];
-        let right = &truncated[sel_end..];
+        // Split the remaining budget around the selection, reusing spare space
+        // near either end of the document.
+        let budget = WAYLAND_SURROUNDING_LIMIT_BYTES - sel.len();
+        let right_budget = budget - start.min(budget / 2);
+        let right = safe_prefix_bytes(&text[end..], right_budget);
+        let left_start = next_char_boundary(text, start.saturating_sub(budget - right.len()));
+        let left = &text[left_start..start];
 
         self.app_left = (!left.is_empty()).then(|| left.to_string());
         self.app_selected = (!sel.is_empty()).then(|| sel.to_string());
@@ -80,6 +92,10 @@ impl ContextBuffer {
             None
         };
         self.app_right = (!right.is_empty()).then(|| right.to_string());
+    }
+
+    pub(crate) fn selection_too_long(&self) -> bool {
+        self.selection_too_long
     }
 
     /// Return the currently selected text in the app (if `cursor != anchor`).
@@ -98,6 +114,7 @@ impl ContextBuffer {
         self.app_right = None;
         self.app_selected = None;
         self.app_selected_span = None;
+        self.selection_too_long = false;
     }
 
     /// Record text committed by the IME into the internal fallback buffer.
@@ -185,6 +202,29 @@ mod tests {
         ctx.update_surrounding("はしをわたる", 4);
         assert_eq!(ctx.left_context(), "は");
         assert_eq!(ctx.right_context(), "しをわたる");
+    }
+
+    #[test]
+    fn preserves_selection_and_nearby_context_in_long_documents() {
+        let mut ctx = ContextBuffer::default();
+        let prefix = "あ".repeat(2000);
+        let text = format!("{prefix}前橋🌉後{prefix}");
+        let start = prefix.len() + "前".len();
+        let end = start + "橋🌉".len();
+        for (c, a, offset) in [(start, end, 0), (end, start, -2)] {
+            ctx.update_surrounding_with_anchor(&text, c, a);
+            assert_eq!(ctx.selected_text(), Some("橋🌉"));
+            assert_eq!(ctx.selected_span(), Some((offset, 2)));
+            assert!(ctx.left_context().ends_with('前'));
+            assert!(ctx.right_context().starts_with('後'));
+            assert!(
+                ctx.left_context().len() + end - start + ctx.right_context().len()
+                    <= WAYLAND_SURROUNDING_LIMIT_BYTES
+            );
+        }
+        ctx.update_surrounding(&text, usize::MAX);
+        assert_eq!(ctx.left_context(), "あ".repeat(1333));
+        assert_eq!(ctx.selected_span(), None);
     }
 
     #[test]

@@ -159,8 +159,7 @@ impl LearningMemory {
             if reading.len() > reading_prefix.len() && reading.starts_with(reading_prefix) {
                 for (surface, st) in map {
                     if st.commits > st.rejections {
-                        let score = (st.commits as i32) * 100
-                            + (st.last_tick.min(1000) as i32)
+                        let score = (st.commits as i32) * 100 + (st.last_tick.min(1000) as i32)
                             - (st.rejections as i32) * 200;
                         hits.push((score, surface.as_str()));
                     }
@@ -255,17 +254,14 @@ impl LearningMemory {
                     ) else {
                         continue;
                     };
-                    mem.stats
-                        .entry(unescape_field(r))
-                        .or_default()
-                        .insert(
-                            unescape_field(s),
-                            SurfaceStats {
-                                commits: c,
-                                rejections: rej,
-                                last_tick: lt,
-                            },
-                        );
+                    mem.stats.entry(unescape_field(r)).or_default().insert(
+                        unescape_field(s),
+                        SurfaceStats {
+                            commits: c,
+                            rejections: rej,
+                            last_tick: lt,
+                        },
+                    );
                 }
                 Some("C") => {
                     let (Some(r), Some(rej), Some(acc), Some(t)) = (
@@ -356,10 +352,8 @@ mod tests {
     fn transfers_word_correction_to_longer_sentence() {
         let mut mem = LearningMemory::default();
         mem.record_correction("せんこう", "先行", "専攻");
-        let fixed = mem.apply_word_corrections(
-            "れきしをせんこうしておらず",
-            "歴史を先行しておらず",
-        );
+        let fixed =
+            mem.apply_word_corrections("れきしをせんこうしておらず", "歴史を先行しておらず");
         assert_eq!(fixed.as_deref(), Some("歴史を専攻しておらず"));
         assert_eq!(mem.apply_word_corrections("はしをわたる", "橋を渡る"), None);
     }

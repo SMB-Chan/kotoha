@@ -187,6 +187,9 @@ mod tests {
         assert_eq!(cfg.threads, 3);
         assert_eq!(cfg.max_branches, 1);
         assert!((cfg.branch_margin - 1.8).abs() < 1e-6);
-        assert_eq!(cfg.apply_punctuation("これは、テストです。"), "これは，テストです．");
+        assert_eq!(
+            cfg.apply_punctuation("これは、テストです。"),
+            "これは，テストです．"
+        );
     }
 }

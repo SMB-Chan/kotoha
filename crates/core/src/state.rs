@@ -11,7 +11,7 @@ use crate::kana::{
     ascii_to_fullwidth, hiragana_to_katakana, katakana_to_hiragana, to_halfwidth_katakana,
 };
 use crate::learning::LearningMemory;
-use crate::rewriter::{append_smart_candidates, CivilDateTime};
+use crate::rewriter::{CivilDateTime, append_smart_candidates};
 use crate::romaji::RomajiConverter;
 
 /// Current composition state.
@@ -111,6 +111,47 @@ struct LastCommit {
     surface: String,
 }
 
+/// Window-local state. Dictionary, learning memory and configuration stay shared.
+pub struct InputSession {
+    context: ContextBuffer,
+    mode: ImeMode,
+    script_mode: InputScriptMode,
+    raw_romaji: String,
+    raw_cursor: usize,
+    hiragana: String,
+    hiragana_cursor: usize,
+    live_kana_len: usize,
+    live_preview: String,
+    candidates: Vec<Candidate>,
+    selected: usize,
+    clauses: Vec<ClauseState>,
+    focused_clause: usize,
+    last_commit: Option<LastCommit>,
+    pending_correction: Option<LastCommit>,
+}
+
+impl Default for InputSession {
+    fn default() -> Self {
+        Self {
+            context: ContextBuffer::default(),
+            mode: ImeMode::Empty,
+            script_mode: InputScriptMode::Hiragana,
+            raw_romaji: String::new(),
+            raw_cursor: 0,
+            hiragana: String::new(),
+            hiragana_cursor: 0,
+            live_kana_len: 0,
+            live_preview: String::new(),
+            candidates: Vec::new(),
+            selected: 0,
+            clauses: Vec::new(),
+            focused_clause: 0,
+            last_commit: None,
+            pending_correction: None,
+        }
+    }
+}
+
 /// Full IME engine session wrapping state machine, context, clause editor, and learning memory.
 pub struct ImeState<R: NeuralReranker> {
     pub converter: Converter<R>,
@@ -191,7 +232,40 @@ impl<R: NeuralReranker> ImeState<R> {
         self.script_mode = mode;
     }
 
-    /// Clear active preedit/conversion buffer without wiping `ime_history` (used on session switch).
+    pub fn exchange_session(&mut self, mut session: InputSession) -> InputSession {
+        std::mem::swap(&mut self.context, &mut session.context);
+        std::mem::swap(&mut self.mode, &mut session.mode);
+        std::mem::swap(&mut self.script_mode, &mut session.script_mode);
+        std::mem::swap(&mut self.raw_romaji, &mut session.raw_romaji);
+        std::mem::swap(&mut self.raw_cursor, &mut session.raw_cursor);
+        std::mem::swap(&mut self.hiragana, &mut session.hiragana);
+        std::mem::swap(&mut self.hiragana_cursor, &mut session.hiragana_cursor);
+        std::mem::swap(&mut self.live_kana_len, &mut session.live_kana_len);
+        std::mem::swap(&mut self.live_preview, &mut session.live_preview);
+        std::mem::swap(&mut self.candidates, &mut session.candidates);
+        std::mem::swap(&mut self.selected, &mut session.selected);
+        std::mem::swap(&mut self.clauses, &mut session.clauses);
+        std::mem::swap(&mut self.focused_clause, &mut session.focused_clause);
+        std::mem::swap(&mut self.last_commit, &mut session.last_commit);
+        std::mem::swap(
+            &mut self.pending_correction,
+            &mut session.pending_correction,
+        );
+        if !self.live_conversion {
+            self.live_preview.clear();
+            self.live_kana_len = 0;
+        }
+        session
+    }
+
+    pub fn conversion_reading(&self) -> Option<String> {
+        (self.mode == ImeMode::Composing
+            && !self.raw_romaji.starts_with('=')
+            && !self.raw_romaji.ends_with('='))
+        .then(|| RomajiConverter::flush(&self.raw_romaji))
+    }
+
+    /// Clear active preedit/conversion buffer without wiping `ime_history`.
     pub fn clear_preedit_only(&mut self) {
         self.reset_buffer();
     }
@@ -215,7 +289,9 @@ impl<R: NeuralReranker> ImeState<R> {
     /// Reset active composition state (e.g., on focus_out or IBus reset).
     pub fn reset(&mut self) {
         self.reset_buffer();
-        self.context.clear_app_context();
+        self.context = ContextBuffer::default();
+        self.last_commit = None;
+        self.pending_correction = None;
     }
 
     /// Select candidate at `index` (e.g., mouse click or digit key on IBus lookup table).
@@ -386,11 +462,23 @@ impl<R: NeuralReranker> ImeState<R> {
                 let fw = ascii_to_fullwidth(&raw);
                 let lower = raw.to_ascii_lowercase();
                 let mut cands = vec![
-                    Candidate { surface: raw.clone(), segments: Vec::new(), score: 0 },
-                    Candidate { surface: fw, segments: Vec::new(), score: 10 },
+                    Candidate {
+                        surface: raw.clone(),
+                        segments: Vec::new(),
+                        score: 0,
+                    },
+                    Candidate {
+                        surface: fw,
+                        segments: Vec::new(),
+                        score: 10,
+                    },
                 ];
                 if lower != raw {
-                    cands.push(Candidate { surface: lower, segments: Vec::new(), score: 20 });
+                    cands.push(Candidate {
+                        surface: lower,
+                        segments: Vec::new(),
+                        score: 20,
+                    });
                 }
                 self.hiragana = raw;
                 self.candidates = cands;
@@ -405,9 +493,7 @@ impl<R: NeuralReranker> ImeState<R> {
             {
                 self.snapshot(true, Some("　".to_string()))
             }
-            (ImeMode::Empty, KeyEvent::Special(SpecialKey::Reconvert)) => {
-                self.handle_reconvert()
-            }
+            (ImeMode::Empty, KeyEvent::Special(SpecialKey::Reconvert)) => self.handle_reconvert(),
             (ImeMode::Empty, KeyEvent::Special(SpecialKey::Backspace)) => {
                 if let Some(last) = self.last_commit.take() {
                     self.pending_correction = Some(last);
@@ -503,7 +589,11 @@ impl<R: NeuralReranker> ImeState<R> {
                 );
                 // Append predictive history completions when user typed a short prefix.
                 if !is_calc {
-                    let base = self.candidates.last().map(|c| c.score + 200).unwrap_or(9000);
+                    let base = self
+                        .candidates
+                        .last()
+                        .map(|c| c.score + 200)
+                        .unwrap_or(9000);
                     for (idx, pred) in self
                         .memory
                         .predict_completions(&self.hiragana, 3)
@@ -756,7 +846,10 @@ impl<R: NeuralReranker> ImeState<R> {
                     self.commit_text(reading, chosen)
                 }
             }
-            (ImeMode::Conversion, KeyEvent::Special(SpecialKey::Escape | SpecialKey::Backspace)) => {
+            (
+                ImeMode::Conversion,
+                KeyEvent::Special(SpecialKey::Escape | SpecialKey::Backspace),
+            ) => {
                 self.mode = ImeMode::Composing;
                 self.candidates.clear();
                 self.clauses.clear();
@@ -790,6 +883,9 @@ impl<R: NeuralReranker> ImeState<R> {
 
     /// Reconvert either the currently selected text in the app or the last committed phrase.
     fn handle_reconvert(&mut self) -> EngineOutput {
+        if self.context.selection_too_long() {
+            return self.snapshot(true, None);
+        }
         // Case A: user highlighted text in the application (cursor != anchor).
         if let Some(selected) = self.context.selected_text().map(str::to_string) {
             let sel_span = self.context.selected_span();
@@ -888,11 +984,41 @@ impl<R: NeuralReranker> ImeState<R> {
         }
     }
 
+    // Long readings refresh at clause boundaries and every other kana.
+    fn should_refresh_draft(&self, kana: &str, pending: &str) -> bool {
+        let n = kana.chars().count();
+        n >= 2
+            && (pending.is_empty() || kana.len() != self.live_kana_len)
+            && (n <= 24
+                || n.is_multiple_of(2)
+                || kana.ends_with(['は', 'が', 'を', 'に', 'で', 'と', 'の', '、', '。']))
+    }
+
+    /// Predict the next tail edit without mutating the session, so the daemon
+    /// can release its shared lock during live inference.
+    pub fn next_draft_reading(&self, ch: char) -> Option<String> {
+        if !self.live_conversion
+            || self.mode != ImeMode::Composing
+            || self.script_mode == InputScriptMode::Direct
+            || self.raw_cursor != self.raw_romaji.chars().count()
+            || self.raw_romaji.starts_with('=')
+        {
+            return None;
+        }
+        let mut raw = self.raw_romaji.clone();
+        raw.push(ch);
+        let res = RomajiConverter::convert(&raw);
+        (self.should_refresh_draft(&res.kana, &res.pending)
+            && self.converter.dict.find_user_word_span(&res.kana).is_none())
+        .then_some(res.kana)
+    }
+
     fn refresh_composing_buffer(&mut self) {
         let total_raw = self.raw_romaji.chars().count();
         self.raw_cursor = self.raw_cursor.min(total_raw);
         let at_tail = self.raw_cursor == total_raw;
 
+        let previous = std::mem::take(&mut self.hiragana);
         let res = RomajiConverter::convert(&self.raw_romaji);
         // Keep canonical (、。) for neural/dictionary lookup; style display output separately.
         let kana = res.kana;
@@ -922,16 +1048,7 @@ impl<R: NeuralReranker> ImeState<R> {
             self.live_kana_len = kana.len();
             return;
         }
-        // Adaptive long-sentence live conversion:
-        // - <= 24 chars: refresh on every completed syllable (~14ms via xsmall)
-        // - > 24 chars: refresh on clause boundaries (particles/punctuation) or every 2 chars
-        //   so typing long paragraphs stays silky smooth with zero stutter.
-        let kana_chars = kana.chars().count();
-        let long_trigger = kana_chars <= 24
-            || kana.ends_with(|c| matches!(c, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | '、' | '。'))
-            || kana_chars.is_multiple_of(2);
-
-        if (res.pending.is_empty() || kana.len() != self.live_kana_len) && long_trigger {
+        if self.should_refresh_draft(&kana, &res.pending) {
             if let Some(draft) =
                 self.converter
                     .live_draft(&kana, self.context.left_context(), &self.memory)
@@ -942,14 +1059,21 @@ impl<R: NeuralReranker> ImeState<R> {
                 return;
             }
         }
-        // Keep previous live prefix + updated pending romaji tail.
-        if self.live_preview.is_empty() {
-            self.live_preview = self.hiragana.clone();
-        } else if !res.pending.is_empty() {
-            // Trim any trailing ASCII pending chars from previous preview and append current pending.
-            let trimmed = self.live_preview.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            self.live_preview = format!("{trimmed}{}", res.pending);
+        // Reuse only the prefix whose reading still matches after an edit.
+        let prefix_len = self.live_kana_len;
+        let prefix = previous.get(..prefix_len).unwrap_or("");
+        if prefix_len > 0 && !prefix.is_empty() && kana.starts_with(prefix) {
+            let pending_len = previous.len() - prefix_len;
+            let retained = self.live_preview.len().saturating_sub(pending_len);
+            if self.live_preview.is_char_boundary(retained) {
+                self.live_preview.truncate(retained);
+                self.live_preview
+                    .push_str(&self.config.apply_punctuation(&self.hiragana[prefix_len..]));
+                return;
+            }
         }
+        self.live_preview = self.config.apply_punctuation(&self.hiragana);
+        self.live_kana_len = 0;
     }
 
     fn enter_clause_mode(&mut self, initial_focus: usize) {
@@ -974,7 +1098,9 @@ impl<R: NeuralReranker> ImeState<R> {
                 if let Some((idx, matched)) = cands
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| !c.surface.is_empty() && remaining_whole.starts_with(&c.surface))
+                    .filter(|(_, c)| {
+                        !c.surface.is_empty() && remaining_whole.starts_with(&c.surface)
+                    })
                     .max_by_key(|(_, c)| c.surface.len())
                 {
                     selected = idx;
@@ -1004,9 +1130,7 @@ impl<R: NeuralReranker> ImeState<R> {
             left.push_str(prev.current_surface());
         }
         let reading = self.clauses[idx].reading.clone();
-        let cands = self
-            .converter
-            .convert(&reading, &left, "", &self.memory, 8);
+        let cands = self.converter.convert(&reading, &left, "", &self.memory, 8);
         self.clauses[idx].candidates = cands;
         self.clauses[idx].selected = 0;
     }
@@ -1100,7 +1224,10 @@ impl<R: NeuralReranker> ImeState<R> {
             }
             ImeMode::Conversion => {
                 if !self.clauses.is_empty() {
-                    self.clauses.iter().map(ClauseState::current_surface).collect()
+                    self.clauses
+                        .iter()
+                        .map(ClauseState::current_surface)
+                        .collect()
                 } else {
                     self.candidates
                         .get(self.selected)
@@ -1147,7 +1274,8 @@ impl<R: NeuralReranker> ImeState<R> {
     }
 
     fn snapshot(&self, consumed: bool, commit: Option<String>) -> EngineOutput {
-        let (preedit, preedit_cursor, focus_range, candidates, selected_candidate) = match self.mode {
+        let (preedit, preedit_cursor, focus_range, candidates, selected_candidate) = match self.mode
+        {
             ImeMode::Empty => (String::new(), 0, None, Vec::new(), 0),
             ImeMode::EnglishWord => (
                 self.raw_romaji.clone(),
@@ -1191,7 +1319,11 @@ impl<R: NeuralReranker> ImeState<R> {
                     text,
                     end_chars,
                     Some((start_chars, end_chars)),
-                    focused.candidates.iter().map(|c| c.surface.clone()).collect(),
+                    focused
+                        .candidates
+                        .iter()
+                        .map(|c| c.surface.clone())
+                        .collect(),
                     focused.selected,
                 )
             }
@@ -1236,6 +1368,30 @@ mod tests {
     use super::*;
     use crate::converter::NoopReranker;
     use crate::dict::Dictionary;
+
+    #[test]
+    fn skipped_live_refresh_keeps_new_kana_and_pending_tail() {
+        let mut ime = ImeState::new(Converter::new(Dictionary::new(), NoopReranker));
+        ime.set_live_conversion(true);
+        for _ in 0..24 {
+            ime.handle_key(KeyEvent::Char('a'));
+        }
+        assert_eq!(ime.next_draft_reading('a'), None);
+        assert_eq!(ime.handle_key(KeyEvent::Char('a')).preedit, "あ".repeat(25));
+        assert_eq!(
+            ime.handle_key(KeyEvent::Char('k')).preedit,
+            format!("{}k", "あ".repeat(25))
+        );
+        assert_eq!(
+            ime.handle_key(KeyEvent::Special(SpecialKey::Backspace))
+                .preedit,
+            "あ".repeat(25)
+        );
+        assert_eq!(
+            ime.handle_key(KeyEvent::Special(SpecialKey::Enter)).commit,
+            Some("あ".repeat(25))
+        );
+    }
 
     #[test]
     fn detects_post_commit_correction_loop() {
@@ -1400,6 +1556,13 @@ mod tests {
         assert_eq!(c2.commit.as_deref(), Some("橋"));
         assert_eq!(ime.memory.recent_corrections(1)[0].accepted, "橋");
 
+        // Oversized selections must not trigger partial or last-commit deletion.
+        let long = "あ".repeat(1500);
+        ime.set_surrounding_text_with_anchor(&long, long.len(), 0);
+        let skipped = ime.handle_key(KeyEvent::Special(SpecialKey::Reconvert));
+        assert_eq!(skipped.delete_surrounding, None);
+        assert!(skipped.preedit.is_empty());
+
         // Reconvert selected text in surrounding_text ("先行" -> jumps to "専攻")
         let s = "歴史を先行";
         ime.set_surrounding_text_with_anchor(s, "歴史を".len(), s.len());
@@ -1412,7 +1575,9 @@ mod tests {
     fn supports_inline_calculator_config_punctuation_and_predictive_history() {
         let dict = Dictionary::from_tsv_str("にほんご\t日本語\tnoun\t2200\n");
         let mut ime = ImeState::new(Converter::new(dict, NoopReranker));
-        ime.apply_config(Config::from_toml_str("punctuation = \"en\"\nspace_width = \"full\"\n"));
+        ime.apply_config(Config::from_toml_str(
+            "punctuation = \"en\"\nspace_width = \"full\"\n",
+        ));
 
         // Fullwidth space on empty buffer
         let sp = ime.handle_key(KeyEvent::Special(SpecialKey::Space));
@@ -1429,7 +1594,8 @@ mod tests {
         ime.handle_key(KeyEvent::Special(SpecialKey::Escape));
 
         // Predictive history completion
-        ime.memory.record_commit("にほんごにゅうりょく", "日本語入力");
+        ime.memory
+            .record_commit("にほんごにゅうりょく", "日本語入力");
         for ch in "nihongo".chars() {
             ime.handle_key(KeyEvent::Char(ch));
         }

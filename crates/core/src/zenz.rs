@@ -156,7 +156,10 @@ pub fn sanitize_neural_output(reading: &str, raw: &str) -> String {
     }
 
     // 0. Reject PUA control tokens (e.g. U+EE00..U+EEFF) or runaway repetition loops.
-    if trimmed.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)) {
+    if trimmed
+        .chars()
+        .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+    {
         return String::new();
     }
     if has_phrase_repetition_loop(trimmed, reading) {
@@ -217,16 +220,24 @@ pub fn sanitize_neural_output(reading: &str, raw: &str) -> String {
         return String::new();
     }
     // Reject hallucinated empty brackets when the input reading had content inside matching brackets.
-    if (out.contains("（）") && !reading.contains("（）") && reading.contains('（') && reading.contains('）'))
-        || (out.contains("「」") && !reading.contains("「」") && reading.contains('「') && reading.contains('」'))
+    if (out.contains("（）")
+        && !reading.contains("（）")
+        && reading.contains('（')
+        && reading.contains('）'))
+        || (out.contains("「」")
+            && !reading.contains("「」")
+            && reading.contains('「')
+            && reading.contains('」'))
     {
         return String::new();
     }
 
     // 3. Preserve unambiguous trailing structural delimiter if input ends with one.
     if let Some(tail) = reading.chars().last() {
-        if matches!(tail, '（' | '「' | '『' | '、' | '。' | '，' | '．' | '！' | '？')
-            && !out.ends_with(tail)
+        if matches!(
+            tail,
+            '（' | '「' | '『' | '、' | '。' | '，' | '．' | '！' | '？'
+        ) && !out.ends_with(tail)
         {
             out.push(tail);
         }
@@ -247,7 +258,10 @@ fn has_phrase_repetition_loop(s: &str, reading: &str) -> bool {
         for start in 0..=(n - unit_len * 3) {
             let unit = &chars[start..start + unit_len];
             // Skip pure symbols (handled separately by truncation so valid prefix is kept).
-            if unit.iter().all(|&c| !c.is_alphanumeric() && !is_japanese_letter(c)) {
+            if unit
+                .iter()
+                .all(|&c| !c.is_alphanumeric() && !is_japanese_letter(c))
+            {
                 continue;
             }
             if &chars[start + unit_len..start + unit_len * 2] == unit
@@ -376,8 +390,12 @@ impl ZenzClient {
     /// 2. Identifies up to `max_branches` high-entropy homophone split points where
     ///    `lp0 - lp1 < branch_margin` (e.g. `先` vs `専`, `加` vs `過`, `白` vs `城`).
     /// 3. Continues ONLY from `prompt + prefix + alt_token` (reusing KV cache!),
-    ///    ranks all unique full-sentence candidates by exact total sequence log-probability.
-    pub fn generate_nbest(&self, reading: &str, left_context: &str) -> io::Result<Vec<(String, f64)>> {
+    ///    reuses the greedy tail score when the alternative rejoins it unambiguously.
+    pub fn generate_nbest(
+        &self,
+        reading: &str,
+        left_context: &str,
+    ) -> io::Result<Vec<(String, f64)>> {
         let prompt = build_zenz_prompt(reading, left_context);
         if let Some(hit) = self
             .nbest_cache
@@ -450,8 +468,9 @@ impl ZenzClient {
         {
             let branch_prompt = format!("{prompt}{pref}{alt_tok}");
             let rem_tokens = max_tokens.saturating_sub(step_idx + 1).max(8);
-            if let Ok((suffix_raw, suffix_steps)) = self.complete_raw(&branch_prompt, rem_tokens, 1) {
-                let suffix_lp: f64 = suffix_steps.iter().map(|s| s.logprob).sum();
+            if let Ok((suffix_raw, suffix_lp)) =
+                self.complete_branch(&branch_prompt, rem_tokens, &steps[step_idx + 1..])
+            {
                 let full_raw = format!("{pref}{alt_tok}{suffix_raw}");
                 let clean = sanitize_neural_output(reading, &full_raw);
                 let total_lp = pref_lp + alt_lp + suffix_lp;
@@ -467,13 +486,43 @@ impl ZenzClient {
             }
         }
 
-        // Rank descending by exact sequence log-probability.
+        // Rejoined branches use the original tail log-probability as an estimate.
         results.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.nbest_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(prompt, results.clone());
         Ok(results)
+    }
+
+    /// Most alternative spellings change just one word. Decode a local
+    /// continuation first if enough tokens remain to amortize the HTTP call.
+    fn complete_branch(
+        &self,
+        prompt: &str,
+        limit: usize,
+        greedy_tail: &[TokenStep],
+    ) -> io::Result<(String, f64)> {
+        const LOOKAHEAD: usize = 6;
+        if greedy_tail.len() > 2 * LOOKAHEAD && limit > LOOKAHEAD {
+            let (mut text, steps) = self.complete_raw(prompt, LOOKAHEAD, 1)?;
+            if steps.len() == LOOKAHEAD {
+                if let Some(rest) = matching_tail(greedy_tail, &steps)
+                    .filter(|tail| LOOKAHEAD + tail.len() <= limit)
+                {
+                    let mut lp: f64 = steps.iter().map(|step| step.logprob).sum();
+                    for step in rest {
+                        text.push_str(&step.token);
+                        lp += step.logprob;
+                    }
+                    return Ok((text, lp));
+                }
+            }
+            // Ambiguous or divergent continuation. Decode the original branch
+            // normally, so an incomplete probe never becomes a candidate.
+        }
+        let (text, steps) = self.complete_raw(prompt, limit, 1)?;
+        Ok((text, steps.iter().map(|step| step.logprob).sum()))
     }
 
     fn complete_raw(
@@ -516,6 +565,33 @@ impl ZenzClient {
     }
 }
 
+/// Require a unique four-token anchor near the expected position. Allow
+/// small changes in word length (e.g. kana versus kanji). The final empty
+/// token from llama-server represents EOS and contributes to the score.
+fn matching_tail<'a>(greedy: &'a [TokenStep], probe: &[TokenStep]) -> Option<&'a [TokenStep]> {
+    const ANCHOR: usize = 4;
+    if !greedy.last()?.token.is_empty()
+        || greedy[..greedy.len() - 1]
+            .iter()
+            .chain(probe)
+            .any(|s| is_control_or_broken_token(&s.token))
+    {
+        return None;
+    }
+    let offset = probe.len().checked_sub(ANCHOR)?;
+    let mut hits = greedy.windows(ANCHOR).enumerate().filter(|(_, window)| {
+        window
+            .iter()
+            .zip(&probe[offset..])
+            .all(|(a, b)| a.token == b.token)
+    });
+    let (at, _) = hits.next()?;
+    if at.abs_diff(offset) > 2 || hits.next().is_some() {
+        return None;
+    }
+    Some(&greedy[at + ANCHOR..])
+}
+
 fn is_control_or_broken_token(tok: &str) -> bool {
     tok.is_empty()
         || tok == "</s>"
@@ -523,7 +599,9 @@ fn is_control_or_broken_token(tok: &str) -> bool {
         || tok == "[UNK]"
         || tok == "[PAD]"
         || tok.contains('\u{FFFD}')
-        || tok.chars().any(|c| matches!(c, '\u{E000}'..='\u{F8FF}' | '\n' | '\r'))
+        || tok
+            .chars()
+            .any(|c| matches!(c, '\u{E000}'..='\u{F8FF}' | '\n' | '\r'))
 }
 
 impl NeuralReranker for ZenzClient {
@@ -586,7 +664,12 @@ impl CascadeZenz {
     }
 
     /// Generate a fast live-conversion draft using the `xsmall` model (or instant user override).
-    pub fn draft(&self, reading: &str, left_context: &str, memory: &LearningMemory) -> io::Result<String> {
+    pub fn draft(
+        &self,
+        reading: &str,
+        left_context: &str,
+        memory: &LearningMemory,
+    ) -> io::Result<String> {
         if let Some(ev) = memory
             .recent_corrections(16)
             .into_iter()
@@ -596,11 +679,18 @@ impl CascadeZenz {
         }
         let raw = self.fast.generate(reading, left_context)?;
         let clean = sanitize_neural_output(reading, &raw);
-        Ok(memory.apply_word_corrections(reading, &clean).unwrap_or(clean))
+        Ok(memory
+            .apply_word_corrections(reading, &clean)
+            .unwrap_or(clean))
     }
 
     /// Generate the final high-accuracy conversion using the `small` model (or instant user override).
-    pub fn commit(&self, reading: &str, left_context: &str, memory: &LearningMemory) -> io::Result<String> {
+    pub fn commit(
+        &self,
+        reading: &str,
+        left_context: &str,
+        memory: &LearningMemory,
+    ) -> io::Result<String> {
         if let Some(ev) = memory
             .recent_corrections(16)
             .into_iter()
@@ -756,8 +846,8 @@ pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
                         // UTF-16 surrogate pair
                         if chars.next()? == '\\' && chars.next()? == 'u' {
                             let low = parse_hex4(&mut chars)?;
-                            let scalar = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let scalar =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             if let Some(c) = char::from_u32(scalar) {
                                 result.push(c);
                             }
@@ -887,7 +977,8 @@ fn extract_json_f64_field(json: &str, key: &str) -> Option<f64> {
 
 fn http_get_health(host: &str, port: u16) -> io::Result<bool> {
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(300))?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(300))?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let req = format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
@@ -957,7 +1048,10 @@ fn read_http_response_keepalive(stream: &mut TcpStream) -> io::Result<(String, b
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty response"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty response",
+        ));
     }
     if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
         return Err(io::Error::other(format!(
@@ -1021,6 +1115,38 @@ fn read_http_response_keepalive(stream: &mut TcpStream) -> io::Result<(String, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_reuse_requires_unique_nearby_anchor_and_complete_output() {
+        let steps = |s: &str| {
+            s.chars()
+                .map(|ch| TokenStep {
+                    token: if ch == '$' {
+                        String::new()
+                    } else {
+                        ch.to_string()
+                    },
+                    logprob: -0.1,
+                    alts: vec![],
+                })
+                .collect::<Vec<_>>()
+        };
+        let probe = steps("ものを運んで");
+        let greedy = steps("者を運んでいる$");
+        let rest = matching_tail(&greedy, &probe).unwrap();
+        assert_eq!(
+            rest.iter().map(|s| s.token.as_str()).collect::<String>(),
+            "いる"
+        );
+        for bad in [
+            "者を運んでいる",
+            "者を運んで荷物を運んでいる$",
+            "者を集めている$",
+            "遠くから人を運んでいる$",
+        ] {
+            assert!(matching_tail(&steps(bad), &probe).is_none());
+        }
+    }
 
     #[test]
     fn builds_zenz_v3_prompt() {

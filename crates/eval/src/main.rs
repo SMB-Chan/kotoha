@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use linuxime_core::{
-    katakana_to_hiragana, sanitize_neural_output, ConnectionMatrix, ContextBuffer,
-    ContextHintReranker, Converter, Dictionary, LearningMemory, NeuralReranker, NoopReranker,
-    RomajiConverter, ZenzServer,
+    ConnectionMatrix, ContextBuffer, ContextHintReranker, Converter, Dictionary, LearningMemory,
+    NeuralReranker, NoopReranker, RomajiConverter, ZenzServer, katakana_to_hiragana,
+    sanitize_neural_output,
 };
 
 struct BenchCase {
@@ -235,9 +235,7 @@ fn print_summary(
     let cer = (total_edits as f64 / total_ref_chars.max(1) as f64) * 100.0;
 
     println!("=== {name} ===");
-    println!(
-        "  Acc@1       : {exact}/{total} ({acc1:.1}%)"
-    );
+    println!("  Acc@1       : {exact}/{total} ({acc1:.1}%)");
     if ctx_total > 0 && noctx_total > 0 {
         println!(
             "    with ctx  : {ctx_ok}/{ctx_total} ({:.1}%)",
@@ -289,7 +287,9 @@ fn eval_converter<R: NeuralReranker>(
 
         let pred = cands.first().map(|c| c.surface.as_str()).unwrap_or("");
         let (ok, dist, best_ref) = best_match(pred, &case.expected);
-        let in_top5 = cands.iter().any(|c| best_match(&c.surface, &case.expected).0);
+        let in_top5 = cands
+            .iter()
+            .any(|c| best_match(&c.surface, &case.expected).0);
         if in_top5 {
             recall5 += 1;
         }
@@ -396,7 +396,10 @@ fn eval_zenz_direct(
         } else {
             if normalize_width(&pred) == normalize_width(best_ref) {
                 width_only_misses += 1;
-            } else if pred.contains("///") || pred.contains("））") || pred.ends_with("（") != best_ref.ends_with("（") {
+            } else if pred.contains("///")
+                || pred.contains("））")
+                || pred.ends_with("（") != best_ref.ends_with("（")
+            {
                 punct_loop_misses += 1;
             } else {
                 other_misses += 1;
@@ -519,7 +522,10 @@ fn run_interactive(mozc_dir: &str, model_path: &str) {
                 mem.record_correction(reading, wrong, fixed.trim());
                 ctx.pop_committed_chars(wrong.chars().count());
                 ctx.push_committed(fixed.trim());
-                println!("(learned correction: {reading} -> {wrong} => {})", fixed.trim());
+                println!(
+                    "(learned correction: {reading} -> {wrong} => {})",
+                    fixed.trim()
+                );
             } else {
                 println!("(no previous conversion to fix)");
             }
@@ -536,7 +542,10 @@ fn run_interactive(mozc_dir: &str, model_path: &str) {
         let cands = conv.convert(&reading, ctx.left_context(), "", &mem, 5);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let top = cands.first().map(|c| c.surface.as_str()).unwrap_or("");
-        println!("  => {top}  ({ms:.1} ms | ctx='{}')", ctx.tail_left_context(60));
+        println!(
+            "  => {top}  ({ms:.1} ms | ctx='{}')",
+            ctx.tail_left_context(60)
+        );
         if cands.len() > 1 {
             let alts: Vec<&str> = cands.iter().skip(1).map(|c| c.surface.as_str()).collect();
             println!("     alts: {}", alts.join(" / "));
@@ -580,14 +589,8 @@ fn main() {
 
         let cases = load_ajimee_json(ajimee_path);
         let (dict, conn) = load_mozc_with_conn(mozc_dir);
-        let server = ZenzServer::spawn(
-            "bin/llama/llama-server",
-            "bin/llama",
-            model_path,
-            18089,
-            2,
-        )
-        .expect("failed to start llama-server");
+        let server = ZenzServer::spawn("bin/llama/llama-server", "bin/llama", model_path, 18089, 2)
+            .expect("failed to start llama-server");
         let client = server.client().with_branching(branches, margin);
         let mut conv = Converter::new(dict, client);
         if let Some(m) = conn {
@@ -597,16 +600,29 @@ fn main() {
         let mut exact = 0usize;
         let mut recall5 = 0usize;
         let mut misses = Vec::new();
+        let mut long_latencies = Vec::new();
+        let mut long_exact = 0;
+        let mut edits = 0;
+        let mut reference_chars = 0;
         let mut latencies = Vec::with_capacity(cases.len());
 
         for (idx, case) in cases.iter().enumerate() {
             let reading = katakana_to_hiragana(&case.reading);
             let t0 = Instant::now();
             let cands = conv.convert(&reading, &case.context, "", &mem, 5);
-            latencies.push(t0.elapsed().as_micros());
+            let elapsed = t0.elapsed().as_micros();
+            latencies.push(elapsed);
             let pred = cands.first().map(|c| c.surface.as_str()).unwrap_or("");
-            let (ok, _dist, best_ref) = best_match(pred, &case.expected);
-            let in_top5 = cands.iter().position(|c| best_match(&c.surface, &case.expected).0);
+            let (ok, dist, best_ref) = best_match(pred, &case.expected);
+            edits += dist;
+            reference_chars += best_ref.chars().count();
+            if reading.chars().count() >= 40 {
+                long_latencies.push(elapsed);
+                long_exact += usize::from(ok);
+            }
+            let in_top5 = cands
+                .iter()
+                .position(|c| best_match(&c.surface, &case.expected).0);
             if in_top5.is_some() {
                 recall5 += 1;
             }
@@ -638,6 +654,19 @@ fn main() {
             latencies[latencies.len() / 2] as f64 / 1000.0,
             latencies[(latencies.len() * 95 / 100).min(latencies.len() - 1)] as f64 / 1000.0,
         );
+        println!(
+            "CER: {:.2}%",
+            edits as f64 * 100.0 / reference_chars.max(1) as f64
+        );
+        if !long_latencies.is_empty() {
+            long_latencies.sort_unstable();
+            let n = long_latencies.len();
+            println!(
+                "Long readings (>=40 chars): Acc@1: {long_exact}/{n} | p50: {:.2} ms | p95: {:.2} ms",
+                long_latencies[n / 2] as f64 / 1000.0,
+                long_latencies[n * 95 / 100] as f64 / 1000.0
+            );
+        }
         for m in &misses {
             println!("{m}");
         }
@@ -668,17 +697,16 @@ fn main() {
             mozc_exact = mozc_exact.with_connection_matrix(Arc::clone(m));
         }
 
-        eval_converter("Mozc OSS Dict + Exact 2672x2672 Matrix (Viterbi)", &mozc_exact, &cases, true);
+        eval_converter(
+            "Mozc OSS Dict + Exact 2672x2672 Matrix (Viterbi)",
+            &mozc_exact,
+            &cases,
+            true,
+        );
 
         println!("Starting local llama-server for {model_path}...");
-        let server = ZenzServer::spawn(
-            "bin/llama/llama-server",
-            "bin/llama",
-            model_path,
-            18089,
-            2,
-        )
-        .expect("failed to start llama-server");
+        let server = ZenzServer::spawn("bin/llama/llama-server", "bin/llama", model_path, 18089, 2)
+            .expect("failed to start llama-server");
         let greedy_client = server.client().with_branching(0, 0.0);
         let mut hybrid_greedy = Converter::new(dict.clone(), greedy_client);
         if let Some(ref m) = conn {

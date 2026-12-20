@@ -140,7 +140,11 @@ fn parse_posix_tz_offset(posix: &str) -> Option<i64> {
 
 /// Produce dynamic smart candidates (dates, times, Japanese eras, inline math, symbols)
 /// for `reading` (and optional `raw_romaji` for calculator expressions like `=12*(34+56)`).
-pub fn dynamic_candidates_with_raw(reading: &str, raw_romaji: &str, now: CivilDateTime) -> Vec<String> {
+pub fn dynamic_candidates_with_raw(
+    reading: &str,
+    raw_romaji: &str,
+    now: CivilDateTime,
+) -> Vec<String> {
     // 1. Inline calculator: `=12*(34+56)` or `1200*1.1=`
     let expr_src = if let Some(e) = raw_romaji.strip_prefix('=') {
         Some(e)
@@ -249,10 +253,7 @@ pub fn emoji_candidates_for(reading: &str) -> &'static [&'static str] {
 
 /// Evaluate a basic arithmetic expression (`+`, `-`, `*`, `/`, parentheses, decimals).
 pub fn eval_math_expr(expr: &str) -> Option<f64> {
-    let bytes: Vec<u8> = expr
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let bytes: Vec<u8> = expr.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() {
         return None;
     }
@@ -344,7 +345,10 @@ fn parse_primary(b: &[u8], pos: &mut usize) -> Option<f64> {
     if *pos == start {
         return None;
     }
-    std::str::from_utf8(&b[start..*pos]).ok()?.parse::<f64>().ok()
+    std::str::from_utf8(&b[start..*pos])
+        .ok()?
+        .parse::<f64>()
+        .ok()
 }
 
 fn format_math_results(val: f64) -> Vec<String> {
@@ -386,7 +390,13 @@ fn format_date_variants(dt: CivilDateTime) -> Vec<String> {
         format!("{}年{}月{}日", dt.year, dt.month, dt.day),
         format!("{}/{:02}/{:02}", dt.year, dt.month, dt.day),
         format!("{}-{:02}-{:02}", dt.year, dt.month, dt.day),
-        format!("{}年{}月{}日({})", dt.year, dt.month, dt.day, dt.weekday_ja()),
+        format!(
+            "{}年{}月{}日({})",
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.weekday_ja()
+        ),
     ];
     if let Some(r) = dt.reiwa_year() {
         out.push(format!("令和{r}年{}月{}日", dt.month, dt.day));
@@ -403,7 +413,8 @@ pub fn append_smart_candidates(
     now: CivilDateTime,
     include_emoji: bool,
 ) {
-    let is_calc = raw_romaji.starts_with('=') || raw_romaji.ends_with('=') || reading.starts_with('=');
+    let is_calc =
+        raw_romaji.starts_with('=') || raw_romaji.ends_with('=') || reading.starts_with('=');
     let mut extras = dynamic_candidates_with_raw(reading, raw_romaji, now);
     if include_emoji && !is_calc {
         for &em in emoji_candidates_for(reading) {
@@ -414,7 +425,10 @@ pub fn append_smart_candidates(
         return;
     }
     if is_calc {
-        let top_score = candidates.first().map(|c| c.score - 50_000).unwrap_or(-50_000);
+        let top_score = candidates
+            .first()
+            .map(|c| c.score - 50_000)
+            .unwrap_or(-50_000);
         for (idx, surface) in extras.into_iter().enumerate() {
             if !candidates.iter().any(|c| c.surface == surface) {
                 candidates.insert(
