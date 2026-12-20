@@ -8,6 +8,7 @@
 //! 5. Lattice Viterbi draft generation + pluggable `NeuralReranker` trait (Zenzai-style draft-and-rerank) (`converter`)
 //! 6. Clean input state machine (`state`)
 
+pub mod align;
 pub mod config;
 pub mod context;
 pub mod converter;
@@ -19,6 +20,7 @@ pub mod romaji;
 pub mod state;
 pub mod zenz;
 
+pub use align::{AlignmentScore, ReadingAligner};
 pub use config::{Config, PunctuationStyle, SpaceWidth};
 pub use context::ContextBuffer;
 pub use converter::{

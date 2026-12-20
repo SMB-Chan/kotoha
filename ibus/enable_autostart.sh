@@ -4,10 +4,12 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 AUTOSTART_DIR="${HOME}/.config/autostart"
 APPS_DIR="${HOME}/.local/share/applications"
+ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
-mkdir -p "${AUTOSTART_DIR}" "${APPS_DIR}" "${SYSTEMD_DIR}"
+mkdir -p "${AUTOSTART_DIR}" "${APPS_DIR}" "${ICON_DIR}" "${SYSTEMD_DIR}"
 chmod +x "${REPO_DIR}/gui/linuxime_settings.py" "${REPO_DIR}/ibus/run.sh" "${REPO_DIR}/ibus/stop.sh"
+cp "${REPO_DIR}/assets/kotoha.svg" "${ICON_DIR}/kotoha.svg"
 
 # 1. Desktop app launcher (appears in GNOME Activities / App Grid as "Kotoha 設定")
 cat > "${APPS_DIR}/linuxime-settings.desktop" << EOF
@@ -16,7 +18,7 @@ Type=Application
 Name=Kotoha (ことは) 設定
 Comment=Kotoha Neural Japanese IME (Mozc + Zenz v3.2) Settings & User Dictionary
 Exec=python3 "${REPO_DIR}/gui/linuxime_settings.py"
-Icon=preferences-desktop-locale
+Icon=kotoha
 Terminal=false
 Categories=Settings;System;Utility;
 Keywords=Kotoha;ことは;IME;Japanese;日本語;辞書;linuxime;

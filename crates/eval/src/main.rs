@@ -429,13 +429,31 @@ fn eval_zenz_direct(
 
 fn load_mozc_with_conn(mozc_dir: &str) -> (Dictionary, Option<Arc<ConnectionMatrix>>) {
     let t_dict = Instant::now();
-    let dict = Dictionary::load_mozc_dir(mozc_dir, Some(24))
-        .expect("failed to load Mozc OSS dictionary");
+    let dict_bin = Path::new(mozc_dir).join(".linuxime_dict.bin");
+    let dict = if dict_bin.exists() {
+        Dictionary::load_bin(&dict_bin).unwrap_or_else(|_| {
+            let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
+                .expect("failed to load Mozc OSS dictionary");
+            let _ = d.save_bin(&dict_bin);
+            d
+        })
+    } else {
+        let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
+            .expect("failed to load Mozc OSS dictionary");
+        let _ = d.save_bin(&dict_bin);
+        d
+    };
+    let conn_bin = Path::new(mozc_dir).join(".linuxime_conn.bin");
     let conn_path = Path::new(mozc_dir).join("connection_single_column.txt");
-    let conn = if conn_path.exists() {
+    let conn = if conn_bin.exists() || conn_path.exists() {
         let t_conn = Instant::now();
-        let m = ConnectionMatrix::load_mozc(&conn_path)
-            .expect("failed to load Mozc connection matrix");
+        let m = if conn_bin.exists() {
+            ConnectionMatrix::load_bin(&conn_bin)
+                .or_else(|_| ConnectionMatrix::load_mozc(&conn_path))
+                .expect("failed to load Mozc connection matrix")
+        } else {
+            ConnectionMatrix::load_mozc(&conn_path).expect("failed to load Mozc connection matrix")
+        };
         println!(
             "Loaded Mozc OSS dict: {} readings, {} entries in {:.2}s | conn matrix {}x{} in {:.2}s\n",
             dict.reading_count(),
@@ -541,6 +559,88 @@ fn main() {
             .map(String::as_str)
             .unwrap_or("models/zenz-v3.2-small-patched.gguf");
         run_interactive(mozc_dir, model_path);
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("--error-analysis") {
+        let ajimee_path = args
+            .get(2)
+            .map(String::as_str)
+            .unwrap_or("data/external/ajimee_v1.json");
+        let mozc_dir = args
+            .get(3)
+            .map(String::as_str)
+            .unwrap_or("data/external/mozc");
+        let model_path = args
+            .get(4)
+            .map(String::as_str)
+            .unwrap_or("models/zenz-v3.2-small-patched.gguf");
+        let branches: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
+        let margin: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(2.2);
+
+        let cases = load_ajimee_json(ajimee_path);
+        let (dict, conn) = load_mozc_with_conn(mozc_dir);
+        let server = ZenzServer::spawn(
+            "bin/llama/llama-server",
+            "bin/llama",
+            model_path,
+            18089,
+            2,
+        )
+        .expect("failed to start llama-server");
+        let client = server.client().with_branching(branches, margin);
+        let mut conv = Converter::new(dict, client);
+        if let Some(m) = conn {
+            conv = conv.with_connection_matrix(m);
+        }
+        let mem = LearningMemory::default();
+        let mut exact = 0usize;
+        let mut recall5 = 0usize;
+        let mut misses = Vec::new();
+        let mut latencies = Vec::with_capacity(cases.len());
+
+        for (idx, case) in cases.iter().enumerate() {
+            let reading = katakana_to_hiragana(&case.reading);
+            let t0 = Instant::now();
+            let cands = conv.convert(&reading, &case.context, "", &mem, 5);
+            latencies.push(t0.elapsed().as_micros());
+            let pred = cands.first().map(|c| c.surface.as_str()).unwrap_or("");
+            let (ok, _dist, best_ref) = best_match(pred, &case.expected);
+            let in_top5 = cands.iter().position(|c| best_match(&c.surface, &case.expected).0);
+            if in_top5.is_some() {
+                recall5 += 1;
+            }
+            if ok {
+                exact += 1;
+            } else {
+                let top5: Vec<String> = cands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{}:{}({})", i + 1, c.surface, c.score))
+                    .collect();
+                misses.push(format!(
+                    "#{idx:03} [top5={:?}] ctx='{}' | in='{}' | exp='{}' | cands=[{}]",
+                    in_top5.map(|p| p + 1),
+                    case.context,
+                    case.reading,
+                    best_ref,
+                    top5.join(", ")
+                ));
+            }
+        }
+        latencies.sort_unstable();
+        println!(
+            "Acc@1: {exact}/{} ({:.1}%) | Recall@5: {recall5}/{} ({:.1}%) | p50: {:.2} ms | p95: {:.2} ms\n",
+            cases.len(),
+            exact as f64 / cases.len() as f64 * 100.0,
+            cases.len(),
+            recall5 as f64 / cases.len() as f64 * 100.0,
+            latencies[latencies.len() / 2] as f64 / 1000.0,
+            latencies[(latencies.len() * 95 / 100).min(latencies.len() - 1)] as f64 / 1000.0,
+        );
+        for m in &misses {
+            println!("{m}");
+        }
         return;
     }
 

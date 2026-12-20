@@ -530,19 +530,29 @@ impl<R: NeuralReranker> ImeState<R> {
             }
             (ImeMode::Composing, KeyEvent::Special(SpecialKey::Enter)) => {
                 let reading = RomajiConverter::flush(&self.raw_romaji);
-                let surface = if self.live_conversion {
-                    // Commit live-converted text (refresh if trailing 'n' just flushed).
-                    self.converter
-                        .live_draft(&reading, self.context.left_context(), &self.memory)
-                        .unwrap_or_else(|| reading.clone())
+                let surface = if self.live_conversion && !self.raw_romaji.starts_with('=') {
+                    // WYSIWYG instant commit when live_preview is already synced (< 0.05 ms,
+                    // zero extra LLM call, preserves configured punctuation style).
+                    if !self.live_preview.is_empty()
+                        && self.hiragana == reading
+                        && self.live_kana_len == reading.len()
+                    {
+                        self.live_preview.clone()
+                    } else {
+                        let draft = self
+                            .converter
+                            .live_draft(&reading, self.context.left_context(), &self.memory)
+                            .unwrap_or_else(|| reading.clone());
+                        self.config.apply_punctuation(&draft)
+                    }
                 } else {
-                    reading.clone()
+                    self.config.apply_punctuation(&reading)
                 };
                 self.commit_text(reading, surface)
             }
             (ImeMode::Composing, KeyEvent::Special(SpecialKey::F6)) => {
-                let text = RomajiConverter::flush(&self.raw_romaji);
-                let reading = text.clone();
+                let reading = RomajiConverter::flush(&self.raw_romaji);
+                let text = self.config.apply_punctuation(&reading);
                 self.commit_text(reading, text)
             }
             (ImeMode::Composing, KeyEvent::Special(SpecialKey::F7)) => {
@@ -1084,7 +1094,8 @@ impl<R: NeuralReranker> ImeState<R> {
                 if self.live_conversion && !self.live_preview.is_empty() {
                     self.live_preview.clone()
                 } else {
-                    RomajiConverter::flush(&self.raw_romaji)
+                    self.config
+                        .apply_punctuation(&RomajiConverter::flush(&self.raw_romaji))
                 }
             }
             ImeMode::Conversion => {
@@ -1480,5 +1491,19 @@ mod tests {
         }
         let no_em = ime.handle_key(KeyEvent::Special(SpecialKey::Space));
         assert!(!no_em.candidates.contains(&"✅".to_string()));
+    }
+
+    #[test]
+    fn live_conversion_enter_preserves_punctuation_style() {
+        let dict = Dictionary::from_tsv_str("てすと\tテスト\tnoun\t2500\n。\t。\tpunct\t1000\n");
+        let mut ime = ImeState::new(Converter::new(dict, NoopReranker));
+        ime.apply_config(Config::from_toml_str(
+            "live_conversion = true\npunctuation = \"comma_period\"\n",
+        ));
+        for ch in "tesuto.".chars() {
+            ime.handle_key(KeyEvent::Char(ch));
+        }
+        let out = ime.handle_key(KeyEvent::Special(SpecialKey::Enter));
+        assert_eq!(out.commit.as_deref(), Some("テスト．"));
     }
 }

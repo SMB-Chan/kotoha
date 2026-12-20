@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d3557"/>
+      <stop offset="55%" stop-color="#0f5e6e"/>
+      <stop offset="100%" stop-color="#14807a"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a7f3d0" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.10"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <path d="M96 24 C68 26, 44 46, 36 82 C62 84, 92 64, 96 24 Z" fill="url(#leaf)"/>
+  <path d="M40 79 C56 64, 72 48, 92 28" stroke="#a7f3d0" stroke-opacity="0.35" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+  <text x="64" y="86" text-anchor="middle"
+        font-family="Noto Sans CJK JP, Noto Sans JP, sans-serif"
+        font-size="64" font-weight="700" fill="#f8fafc">言</text>
+</svg>

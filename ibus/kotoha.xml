@@ -17,6 +17,7 @@
             <layout>default</layout>
             <longname>Kotoha (ことは)</longname>
             <description>文脈理解ニューラル日本語IME（Rust + Mozc + Zenz v3.2）</description>
+            <icon>/usr/share/icons/hicolor/scalable/apps/kotoha.svg</icon>
             <rank>99</rank>
             <icon_prop_key>InputMode</icon_prop_key>
             <symbol>言</symbol>

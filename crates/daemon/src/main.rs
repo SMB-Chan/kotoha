@@ -50,6 +50,23 @@ impl NeuralReranker for BackendReranker {
         }
     }
 
+    fn generate_neural_candidates(
+        &self,
+        reading: &str,
+        left_context: &str,
+        right_context: &str,
+        memory: &LearningMemory,
+    ) -> Option<Vec<(String, f64)>> {
+        match self {
+            BackendReranker::Single(c) => {
+                c.generate_neural_candidates(reading, left_context, right_context, memory)
+            }
+            BackendReranker::Cascade(c) => {
+                c.generate_neural_candidates(reading, left_context, right_context, memory)
+            }
+        }
+    }
+
     fn live_draft(
         &self,
         reading: &str,
@@ -305,7 +322,7 @@ fn process_request_line(
                     false,
                 )
             } else {
-                state.ime.converter.dict.insert(DictEntry {
+                state.ime.converter.dict.insert_user_entry(DictEntry {
                     reading: reading.clone(),
                     surface: surface.clone(),
                     pos: Pos::Noun,
@@ -313,8 +330,6 @@ fn process_request_line(
                     right_id: 1851,
                     cost: 1500,
                 });
-                state.ime.memory.record_correction(&reading, "", &surface);
-                let _ = state.ime.memory.save_tsv(&state.memory_path);
                 if let Some(parent) = state.user_dict_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -466,13 +481,13 @@ fn load_dict_and_conn(mozc_dir: &Path, user_dict_path: &Path) -> (Dictionary, Op
     let dict_bin = mozc_dir.join(".linuxime_dict.bin");
     let mut dict = if dict_bin.exists() {
         Dictionary::load_bin(&dict_bin).unwrap_or_else(|_| {
-            let d = Dictionary::load_mozc_dir(mozc_dir, Some(24))
+            let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
                 .expect("failed to load Mozc OSS dictionary");
             let _ = d.save_bin(&dict_bin);
             d
         })
     } else {
-        let d = Dictionary::load_mozc_dir(mozc_dir, Some(24))
+        let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
             .expect("failed to load Mozc OSS dictionary");
         let _ = d.save_bin(&dict_bin);
         d

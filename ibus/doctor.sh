@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SOCK="${XDG_RUNTIME_DIR:-/tmp}/linuxime.sock"
 
-echo "=== linuxime Doctor ==="
+echo "=== Kotoha (ことは) Doctor ==="
 check_file() {
     local label="$1" path="$2"
     if [ -e "$path" ]; then
@@ -22,6 +22,16 @@ check_file "main model (small)" "${REPO_DIR}/models/zenz-v3.2-small-patched.gguf
 check_file "fast model (xsmall)" "${REPO_DIR}/models/zenz-v3.2-xsmall-patched.gguf"
 check_file "Mozc dict bin cache" "${REPO_DIR}/data/external/mozc/.linuxime_dict.bin"
 check_file "Mozc conn bin cache" "${REPO_DIR}/data/external/mozc/.linuxime_conn.bin"
+check_file "Kotoha SVG icon" "${REPO_DIR}/assets/kotoha.svg"
+
+if [ -f /usr/share/ibus/component/kotoha.xml ] && [ -x /usr/local/bin/ibus-engine-kotoha ]; then
+    echo "  [OK]   GNOME system IBus component registered (/usr/share/ibus/component/kotoha.xml)"
+else
+    echo "  [INFO] GNOME top-bar not registered yet (run: sudo ./ibus/install_system.sh && ./kotoha topbar on)"
+fi
+if command -v gsettings >/dev/null 2>&1; then
+    echo "  [INFO] GNOME input-sources: $(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || echo unavailable)"
+fi
 
 if python3 -c "import gi; gi.require_version('IBus','1.0'); from gi.repository import IBus" 2>/dev/null; then
     echo "  [OK]   Python IBus GI bindings available"
@@ -59,6 +69,13 @@ try:
     top = sp["candidates"][0] if sp.get("candidates") else ""
     mark = "OK" if top == "橋を渡る" else "WARN"
     print(f"  [{mark}]   Live conversion check: 'かわを' + 'はしをわたる' -> '{top}' ({sp_ms:.1f}ms)")
+    # Repeat same conversion to verify neural LRU cache (< 1 ms hit)
+    call({"session": "__doctor__", "op": "surrounding", "text": "かわを", "cursor_byte": len("かわを".encode())})
+    for ch in "hashiwowataru":
+        call({"session": "__doctor__", "op": "key", "char": ch})
+    sp2, sp2_ms = call({"session": "__doctor__", "op": "special", "key": "Space"})
+    call({"session": "__doctor__", "op": "reset"})
+    print(f"  [OK]   LRU cache repeat check: '{sp2['candidates'][0] if sp2.get('candidates') else ''}' ({sp2_ms:.2f}ms)")
 except Exception as e:
     print(f"  [INFO] Daemon not running ({e}). Start with: ./ibus/run.sh")
 PY

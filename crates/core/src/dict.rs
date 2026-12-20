@@ -225,10 +225,12 @@ fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
 }
 
 /// Memory-conscious prefix-indexed dictionary capable of holding the full
-/// Mozc OSS lexicon (~1.26M entries) comfortably in RAM.
+/// Mozc OSS lexicon (~1.28M entries) comfortably in RAM, plus a dedicated
+/// reloadable user-dictionary layer that fuses directly with neural conversion.
 #[derive(Debug, Default, Clone)]
 pub struct Dictionary {
     by_reading: HashMap<Box<str>, Vec<CompactEntry>>,
+    user_by_reading: HashMap<Box<str>, Vec<CompactEntry>>,
     max_reading_bytes: usize,
     entry_count: usize,
 }
@@ -238,7 +240,7 @@ impl Dictionary {
         Self::default()
     }
 
-    /// Insert a single entry, keeping the reading's candidate bucket sorted by cost ascending.
+    /// Insert a single base dictionary entry, keeping the reading's bucket sorted by cost ascending.
     pub fn insert(&mut self, entry: DictEntry) {
         if entry.reading.len() > self.max_reading_bytes {
             self.max_reading_bytes = entry.reading.len();
@@ -258,10 +260,39 @@ impl Dictionary {
         self.entry_count += 1;
     }
 
-    /// Merge a user TSV dictionary (`reading\tsurface[\tpos[\tcost]]`) into this dictionary
-    /// with a low default cost (1500) so user-registered words surface cleanly ahead of defaults.
+    /// Insert an explicit user dictionary entry (takes priority over neural conversion).
+    pub fn insert_user_entry(&mut self, entry: DictEntry) {
+        if entry.reading.len() > self.max_reading_bytes {
+            self.max_reading_bytes = entry.reading.len();
+        }
+        let slot = self
+            .user_by_reading
+            .entry(entry.reading.into_boxed_str())
+            .or_default();
+        if let Some(existing) = slot.iter_mut().find(|e| e.surface.as_ref() == entry.surface) {
+            existing.cost = existing.cost.min(entry.cost);
+            existing.pos = entry.pos;
+        } else {
+            slot.push(CompactEntry {
+                surface: entry.surface.into_boxed_str(),
+                pos: entry.pos,
+                left_id: entry.left_id,
+                right_id: entry.right_id,
+                cost: entry.cost,
+            });
+            self.entry_count += 1;
+        }
+        slot.sort_unstable_by_key(|e| e.cost);
+    }
+
+    /// Reload a user TSV dictionary (`reading\tsurface[\tpos[\tcost]]`), replacing any
+    /// previous user-layer entries cleanly so deletions in GTK4 Settings take effect immediately.
     pub fn merge_user_tsv(&mut self, path: impl AsRef<Path>) -> io::Result<usize> {
         let content = fs::read_to_string(path)?;
+        let prev_user_entries: usize = self.user_by_reading.values().map(Vec::len).sum();
+        self.entry_count = self.entry_count.saturating_sub(prev_user_entries);
+        self.user_by_reading.clear();
+
         let mut added = 0usize;
         for line in content.lines() {
             let trimmed = line.trim();
@@ -276,7 +307,7 @@ impl Dictionary {
                 .next()
                 .and_then(|s| s.parse::<i32>().ok())
                 .unwrap_or(1500);
-            self.insert(DictEntry {
+            self.insert_user_entry(DictEntry {
                 reading: reading.to_string(),
                 surface: surface.to_string(),
                 pos,
@@ -287,6 +318,40 @@ impl Dictionary {
             added += 1;
         }
         Ok(added)
+    }
+
+    /// Return explicitly user-registered surfaces for exact `reading`, sorted by priority.
+    pub fn user_surfaces(&self, reading: &str) -> Vec<&str> {
+        self.user_by_reading
+            .get(reading)
+            .map(|list| list.iter().map(|e| e.surface.as_ref()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Find the longest user-registered word (`>= 2` chars) occurring inside a longer `reading`,
+    /// returning `(byte_start, byte_end, user_reading, user_surface)` for neural sentence fusion.
+    pub fn find_user_word_span<'a>(&'a self, reading: &str) -> Option<(usize, usize, &'a str, &'a str)> {
+        if self.user_by_reading.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize, &'a str, &'a str)> = None;
+        for (u_read, entries) in &self.user_by_reading {
+            if u_read.chars().count() < 2 || u_read.len() >= reading.len() {
+                continue;
+            }
+            let Some(top) = entries.first() else { continue };
+            if let Some(start) = reading.find(u_read.as_ref()) {
+                let end = start + u_read.len();
+                let better = match best {
+                    None => true,
+                    Some((_, _, best_r, _)) => u_read.len() > best_r.len(),
+                };
+                if better {
+                    best = Some((start, end, u_read.as_ref(), top.surface.as_ref()));
+                }
+            }
+        }
+        best
     }
 
     /// Load a custom 4-column TSV dictionary (`reading\tsurface\tpos\tcost`).
@@ -426,10 +491,10 @@ impl Dictionary {
         Ok(())
     }
 
-    /// Save dictionary to a compact binary cache (`LIMEDIC1`) for fast startup.
+    /// Save dictionary to a compact binary cache (`LIMEDIC2`) for fast startup.
     pub fn save_bin(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
-        w.write_all(b"LIMEDIC1")?;
+        w.write_all(b"LIMEDIC2")?;
         w.write_all(&(self.max_reading_bytes as u32).to_le_bytes())?;
         w.write_all(&(self.by_reading.len() as u32).to_le_bytes())?;
         for (reading, entries) in &self.by_reading {
@@ -455,7 +520,7 @@ impl Dictionary {
         let mut r = BufReader::with_capacity(256 * 1024, File::open(path)?);
         let mut hdr = [0u8; 16];
         r.read_exact(&mut hdr)?;
-        if &hdr[..8] != b"LIMEDIC1" {
+        if &hdr[..8] != b"LIMEDIC2" {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid dict bin magic"));
         }
         let max_reading_bytes = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
@@ -501,33 +566,58 @@ impl Dictionary {
 
         Ok(Self {
             by_reading,
+            user_by_reading: HashMap::new(),
             max_reading_bytes,
             entry_count: total_entries,
         })
     }
 
-    /// Return all entries matching exact reading.
+    /// Return all entries matching exact reading (user dictionary entries first).
     pub fn exact(&self, reading: &str) -> Vec<DictEntry> {
-        self.by_reading
-            .get(reading)
-            .map(|list| {
-                list.iter()
-                    .map(|e| DictEntry {
+        let mut out = Vec::new();
+        if let Some(list) = self.user_by_reading.get(reading) {
+            for e in list {
+                out.push(DictEntry {
+                    reading: reading.to_string(),
+                    surface: e.surface.to_string(),
+                    pos: e.pos,
+                    left_id: e.left_id,
+                    right_id: e.right_id,
+                    cost: e.cost,
+                });
+            }
+        }
+        if let Some(list) = self.by_reading.get(reading) {
+            for e in list {
+                if !out.iter().any(|x| x.surface == e.surface.as_ref()) {
+                    out.push(DictEntry {
                         reading: reading.to_string(),
                         surface: e.surface.to_string(),
                         pos: e.pos,
                         left_id: e.left_id,
                         right_id: e.right_id,
                         cost: e.cost,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+                    });
+                }
+            }
+        }
+        out
     }
 
-    /// Reverse-lookup the lowest-cost hiragana reading for an exact `surface`.
+    /// Reverse-lookup the lowest-cost hiragana reading for an exact `surface`
+    /// (checking user dictionary entries first).
     pub fn reverse_lookup_reading(&self, surface: &str) -> Option<String> {
         let mut best: Option<(&str, i32)> = None;
+        for (reading, entries) in &self.user_by_reading {
+            for e in entries {
+                if e.surface.as_ref() == surface && best.is_none_or(|(_, bc)| e.cost < bc) {
+                    best = Some((reading.as_ref(), e.cost));
+                }
+            }
+        }
+        if let Some((r, _)) = best {
+            return Some(r.to_string());
+        }
         for (reading, entries) in &self.by_reading {
             for e in entries {
                 if e.surface.as_ref() == surface && best.is_none_or(|(_, bc)| e.cost < bc) {
@@ -538,7 +628,8 @@ impl Dictionary {
         best.map(|(r, _)| r.to_string())
     }
 
-    /// Visit up to `max_per_prefix` lowest-cost entries matching each prefix of `text`.
+    /// Visit up to `max_per_prefix` lowest-cost entries matching each prefix of `text`
+    /// (visiting user dictionary entries before base entries).
     pub fn common_prefix_visit_full<F>(&self, text: &str, max_per_prefix: usize, mut f: F)
     where
         F: FnMut(&str, &str, Pos, u16, u16, i32),
@@ -550,7 +641,8 @@ impl Dictionary {
                 break;
             }
             let prefix = &text[..end];
-            if let Some(entries) = self.by_reading.get(prefix) {
+            let mut emitted = 0usize;
+            if let Some(entries) = self.user_by_reading.get(prefix) {
                 for entry in entries.iter().take(max_per_prefix) {
                     f(
                         prefix,
@@ -560,6 +652,21 @@ impl Dictionary {
                         entry.right_id,
                         entry.cost,
                     );
+                    emitted += 1;
+                }
+            }
+            if emitted < max_per_prefix {
+                if let Some(entries) = self.by_reading.get(prefix) {
+                    for entry in entries.iter().take(max_per_prefix - emitted) {
+                        f(
+                            prefix,
+                            &entry.surface,
+                            entry.pos,
+                            entry.left_id,
+                            entry.right_id,
+                            entry.cost,
+                        );
+                    }
                 }
             }
         }
@@ -657,5 +764,20 @@ mod tests {
         assert_eq!(loaded_c.size(), 2);
         assert_eq!(loaded_c.cost(0, 1), -20);
         assert_eq!(loaded_c.cost(1, 1), 40);
+    }
+
+    #[test]
+    fn reload_user_tsv_replaces_deleted_entries_cleanly() {
+        let mut dict = Dictionary::from_tsv_str("ことは\t事は\tnoun\t3000\n");
+        let tmp = std::env::temp_dir().join("linuxime_user_dict_reload_test.tsv");
+        fs::write(&tmp, "ことは\tKotoha\tnoun\t1500\n").unwrap();
+        assert_eq!(dict.merge_user_tsv(&tmp).unwrap(), 1);
+        assert_eq!(dict.user_surfaces("ことは"), vec!["Kotoha"]);
+
+        // Now remove entry from TSV and reload -> ghost entry must be gone.
+        fs::write(&tmp, "# empty\n").unwrap();
+        assert_eq!(dict.merge_user_tsv(&tmp).unwrap(), 0);
+        assert!(dict.user_surfaces("ことは").is_empty());
+        let _ = fs::remove_file(&tmp);
     }
 }
