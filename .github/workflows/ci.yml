@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust unit tests & build
+        run: |
+          cargo test --workspace
+          cargo build --release --workspace
+      - name: Python syntax checks (IBus bridge, GTK4 GUI, GGUF patcher)
+        run: python3 -m py_compile ibus/linuxime_ibus.py gui/linuxime_settings.py scripts/patch_zenz_gguf.py
+      - name: C++17 Fcitx5 daemon client unit tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror fcitx5/tests/test_daemon_client.cpp -o /tmp/test_linuxime_cpp
+          /tmp/test_linuxime_cpp

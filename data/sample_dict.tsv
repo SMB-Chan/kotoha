@@ -1,0 +1,78 @@
+# reading	surface	pos	cost
+# Particles / auxiliaries
+は	は	particle	1800
+が	が	particle	1800
+を	を	particle	1800
+に	に	particle	1800
+で	で	particle	1900
+と	と	particle	1900
+の	の	particle	1700
+も	も	particle	2100
+へ	へ	particle	2200
+から	から	particle	2300
+まで	まで	particle	2400
+です	です	aux	2000
+ます	ます	aux	2000
+した	した	aux	2100
+ている	ている	aux	2200
+# Homophones: はし
+はし	端	noun	3500
+はし	橋	noun	3600
+はし	箸	noun	3700
+# Homophones: かみ
+かみ	紙	noun	3400
+かみ	髪	noun	3600
+かみ	神	noun	3800
+# Homophones: きかい
+きかい	機械	noun	3200
+きかい	機会	noun	3300
+きかい	奇怪	noun	4500
+# Homophones: いこう
+いこう	以降	noun	3300
+いこう	移行	noun	3400
+いこう	意向	noun	3500
+# Homophones: せいさく
+せいさく	政策	noun	3300
+せいさく	制作	noun	3400
+せいさく	製作	noun	3500
+# Homophones: へんかん
+へんかん	変換	noun	2800
+# Common nouns & phrases
+にほんご	日本語	noun	2200
+にゅうりょく	入力	noun	2600
+きょう	今日	noun	2300
+あした	明日	noun	2400
+かわ	川	noun	3100
+ごはん	ご飯	noun	2900
+しょくじ	食事	noun	3000
+てがみ	手紙	noun	3100
+びようしつ	美容室	noun	3200
+こうじょう	工場	noun	3200
+しゃしん	写真	noun	3000
+どうが	動画	noun	3000
+せいど	精度	noun	2900
+かいぜん	改善	noun	2800
+しすてむ	システム	noun	2600
+さーばー	サーバー	noun	2700
+えいご	英語	noun	2900
+ぶひん	部品	noun	3100
+# Common verbs
+わたる	渡る	verb	3000
+つかう	使う	verb	2900
+たべる	食べる	verb	2900
+かく	書く	verb	2900
+きる	切る	verb	3000
+うつ	打つ	verb	3100
+みる	見る	verb	2800
+あげる	上げる	verb	3000
+つくる	作る	verb	2900
+かえる	変える	verb	3000
+かえる	帰る	verb	3100
+かえる	替える	verb	3200
+かう	買う	verb	3000
+うごかす	動かす	verb	3100
+おこなう	行う	verb	3000
+すすめる	進める	verb	3000
+# Punctuation
+。	。	punct	1000
+、	、	punct	1000

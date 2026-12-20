@@ -1,0 +1,9 @@
+[package]
+name = "linuxime-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unix domain socket daemon exposing linuxime-core (Mozc + Zenz GGUF + persistent memory) to IBus/Fcitx5 frontends."
+
+[dependencies]
+linuxime-core = { path = "../core" }

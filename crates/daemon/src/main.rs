@@ -1,0 +1,662 @@
+//! `linuxime-daemon` — Multi-client concurrent Unix domain socket IME engine server.
+//!
+//! Architecture:
+//! - Spawns one thread per Unix socket client (`linuxime_ibus.py`, `status.sh`, `add_word.sh`,
+//!   `reload.sh`, `stop.sh`) sharing a single `Arc<Mutex<DaemonState>>` so persistent IBus
+//!   connections never block CLI utilities or concurrent app windows.
+//! - Dual-model cascade (`zenz-v3.2-xsmall` for live drafts + `zenz-v3.2-small` for Space/commit).
+//! - Fast binary cache (`LIMEDIC1` / `LIMECONN`, ~0.30s load for 1.26M entries + 7.13M costs).
+//! - Per-window session isolation (`Direct`/`Hiragana` mode + `ContextBuffer`) with zero RAM copy.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use linuxime_core::zenz::{extract_json_string_field, json_escape};
+use linuxime_core::{
+    CascadeZenz, Config, ConnectionMatrix, ContextBuffer, Converter, DictEntry, Dictionary,
+    EngineOutput, ImeState, InputScriptMode, KeyEvent, LearningMemory, NeuralReranker, Pos,
+    SpecialKey, ZenzClient, ZenzServer,
+};
+
+enum BackendReranker {
+    Single(ZenzClient),
+    Cascade(CascadeZenz),
+}
+
+impl NeuralReranker for BackendReranker {
+    fn rerank(
+        &self,
+        reading: &str,
+        left_context: &str,
+        right_context: &str,
+        memory: &LearningMemory,
+        candidates: &mut [linuxime_core::Candidate],
+    ) {
+        match self {
+            BackendReranker::Single(c) => {
+                c.rerank(reading, left_context, right_context, memory, candidates)
+            }
+            BackendReranker::Cascade(c) => {
+                c.rerank(reading, left_context, right_context, memory, candidates)
+            }
+        }
+    }
+
+    fn live_draft(
+        &self,
+        reading: &str,
+        left_context: &str,
+        memory: &LearningMemory,
+    ) -> Option<String> {
+        match self {
+            BackendReranker::Single(c) => c.live_draft(reading, left_context, memory),
+            BackendReranker::Cascade(c) => c.live_draft(reading, left_context, memory),
+        }
+    }
+}
+
+struct SavedSession {
+    context: ContextBuffer,
+    script_mode: InputScriptMode,
+}
+
+struct SessionManager {
+    active_id: String,
+    saved: HashMap<String, SavedSession>,
+}
+
+impl SessionManager {
+    fn new() -> Self {
+        Self {
+            active_id: "default".to_string(),
+            saved: HashMap::new(),
+        }
+    }
+
+    /// Switch per-window context and input mode (`あ` vs `A`) cleanly with zero RAM duplication.
+    fn activate(&mut self, session_id: &str, ime: &mut ImeState<BackendReranker>) {
+        if session_id.is_empty() || session_id == self.active_id {
+            return;
+        }
+        ime.clear_preedit_only();
+        let outgoing_ctx = std::mem::take(&mut ime.context);
+        let outgoing_mode = ime.script_mode();
+        self.saved.insert(
+            self.active_id.clone(),
+            SavedSession {
+                context: outgoing_ctx,
+                script_mode: outgoing_mode,
+            },
+        );
+        if self.saved.len() > 64 {
+            if let Some(oldest_key) = self.saved.keys().next().cloned() {
+                if oldest_key != session_id {
+                    self.saved.remove(&oldest_key);
+                }
+            }
+        }
+        if let Some(restored) = self.saved.remove(session_id) {
+            ime.context = restored.context;
+            ime.set_script_mode(restored.script_mode);
+        } else {
+            ime.context = ContextBuffer::default();
+            ime.set_script_mode(InputScriptMode::Hiragana);
+        }
+        self.active_id = session_id.to_string();
+    }
+}
+
+struct DaemonState {
+    ime: ImeState<BackendReranker>,
+    sessions: SessionManager,
+    memory_path: PathBuf,
+    user_dict_path: PathBuf,
+    config_path: PathBuf,
+    is_cascade: bool,
+}
+
+fn default_socket_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        PathBuf::from(xdg).join("linuxime.sock")
+    } else {
+        PathBuf::from("/tmp/linuxime.sock")
+    }
+}
+
+fn default_memory_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        PathBuf::from(home).join(".local/share/linuxime/memory.tsv")
+    } else {
+        PathBuf::from("memory.tsv")
+    }
+}
+
+fn default_user_dict_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        PathBuf::from(home).join(".config/linuxime/user_dict.tsv")
+    } else {
+        PathBuf::from("user_dict.tsv")
+    }
+}
+
+fn default_config_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        PathBuf::from(home).join(".config/linuxime/config.toml")
+    } else {
+        PathBuf::from("config.toml")
+    }
+}
+
+fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)?;
+    let rest = json[start + needle.len()..].split_once(':')?.1.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn format_output_json(out: &EngineOutput) -> String {
+    let commit = match &out.commit {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".to_string(),
+    };
+    let (f_start, f_end) = out.focus_range.unwrap_or((0, 0));
+    let (del_off, del_len) = out.delete_surrounding.unwrap_or((0, 0));
+    let cands: Vec<String> = out
+        .candidates
+        .iter()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .collect();
+    format!(
+        "{{\"ok\":true,\"consumed\":{},\"direct\":{},\"live\":{},\"preedit\":\"{}\",\"cursor\":{},\"focus_start\":{f_start},\"focus_end\":{f_end},\"delete_offset\":{del_off},\"delete_chars\":{del_len},\"commit\":{commit},\"candidates\":[{}],\"selected\":{}}}\n",
+        out.consumed,
+        out.direct,
+        out.live,
+        json_escape(&out.preedit),
+        out.preedit_cursor,
+        cands.join(","),
+        out.selected_candidate
+    )
+}
+
+fn process_request_line(
+    trimmed: &str,
+    state: &mut DaemonState,
+    shutdown_flag: &AtomicBool,
+) -> (String, bool) {
+    if let Some(sid) = extract_json_string_field(trimmed, "session") {
+        state.sessions.activate(&sid, &mut state.ime);
+    }
+    let op = extract_json_string_field(trimmed, "op").unwrap_or_default();
+    match op.as_str() {
+        "ping" => ("{\"ok\":true,\"pong\":true}\n".to_string(), false),
+        "status" => (
+            format!(
+                "{{\"ok\":true,\"entries\":{},\"corrections\":{},\"learned_readings\":{},\"sessions\":{},\"active_session\":\"{}\",\"direct\":{},\"live\":{},\"cascade\":{}}}\n",
+                state.ime.converter.dict.entry_count(),
+                state.ime.memory.correction_count(),
+                state.ime.memory.stat_reading_count(),
+                state.sessions.saved.len() + 1,
+                json_escape(&state.sessions.active_id),
+                state.ime.script_mode() == InputScriptMode::Direct,
+                state.ime.live_conversion(),
+                state.is_cascade
+            ),
+            false,
+        ),
+        "reload" => {
+            let mut reloaded_cfg = false;
+            if state.config_path.exists() {
+                if let Ok(cfg) = Config::load(&state.config_path) {
+                    state.ime.apply_config(cfg);
+                    reloaded_cfg = true;
+                }
+            }
+            let added_words = if state.user_dict_path.exists() {
+                state
+                    .ime
+                    .converter
+                    .dict
+                    .merge_user_tsv(&state.user_dict_path)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                format!(
+                    "{{\"ok\":true,\"reloaded_config\":{reloaded_cfg},\"merged_user_words\":{added_words},\"live\":{}}}\n",
+                    state.ime.live_conversion()
+                ),
+                false,
+            )
+        }
+        "list_memory" => {
+            let items: Vec<String> = state
+                .ime
+                .memory
+                .recent_corrections(64)
+                .into_iter()
+                .map(|ev| {
+                    format!(
+                        "{{\"reading\":\"{}\",\"rejected\":\"{}\",\"accepted\":\"{}\",\"tick\":{}}}",
+                        json_escape(&ev.reading),
+                        json_escape(&ev.rejected),
+                        json_escape(&ev.accepted),
+                        ev.tick
+                    )
+                })
+                .collect();
+            (
+                format!(
+                    "{{\"ok\":true,\"learned_readings\":{},\"corrections\":[{}]}}\n",
+                    state.ime.memory.stat_reading_count(),
+                    items.join(",")
+                ),
+                false,
+            )
+        }
+        "delete_correction" => {
+            let reading = extract_json_string_field(trimmed, "reading").unwrap_or_default();
+            let accepted = extract_json_string_field(trimmed, "accepted").unwrap_or_default();
+            let removed = state.ime.memory.remove_correction(&reading, &accepted);
+            let _ = state.ime.memory.save_tsv(&state.memory_path);
+            (format!("{{\"ok\":true,\"removed\":{removed}}}\n"), false)
+        }
+        "clear_memory" => {
+            state.ime.memory.clear();
+            let _ = state.ime.memory.save_tsv(&state.memory_path);
+            ("{\"ok\":true,\"cleared\":true}\n".to_string(), false)
+        }
+        "convert_preview" => {
+            let ctx = extract_json_string_field(trimmed, "context").unwrap_or_default();
+            let reading = extract_json_string_field(trimmed, "reading").unwrap_or_default();
+            let t0 = Instant::now();
+            let cands = state
+                .ime
+                .converter
+                .convert(&reading, &ctx, "", &state.ime.memory, 8);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let list: Vec<String> = cands
+                .into_iter()
+                .map(|c| format!("\"{}\"", json_escape(&c.surface)))
+                .collect();
+            (
+                format!(
+                    "{{\"ok\":true,\"ms\":{ms:.2},\"candidates\":[{}]}}\n",
+                    list.join(",")
+                ),
+                false,
+            )
+        }
+        "add_word" => {
+            let reading = extract_json_string_field(trimmed, "reading").unwrap_or_default();
+            let surface = extract_json_string_field(trimmed, "surface").unwrap_or_default();
+            if reading.is_empty() || surface.is_empty() {
+                (
+                    "{\"ok\":false,\"error\":\"reading and surface required\"}\n".to_string(),
+                    false,
+                )
+            } else {
+                state.ime.converter.dict.insert(DictEntry {
+                    reading: reading.clone(),
+                    surface: surface.clone(),
+                    pos: Pos::Noun,
+                    left_id: 1851,
+                    right_id: 1851,
+                    cost: 1500,
+                });
+                state.ime.memory.record_correction(&reading, "", &surface);
+                let _ = state.ime.memory.save_tsv(&state.memory_path);
+                if let Some(parent) = state.user_dict_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&state.user_dict_path)
+                {
+                    let _ = writeln!(f, "{reading}\t{surface}\tnoun\t1500");
+                }
+                (
+                    format!(
+                        "{{\"ok\":true,\"added\":{{\"reading\":\"{}\",\"surface\":\"{}\"}}}}\n",
+                        json_escape(&reading),
+                        json_escape(&surface)
+                    ),
+                    false,
+                )
+            }
+        }
+        "shutdown" => {
+            let _ = state.ime.memory.save_tsv(&state.memory_path);
+            shutdown_flag.store(true, Ordering::SeqCst);
+            ("{\"ok\":true,\"bye\":true}\n".to_string(), true)
+        }
+        "reset" => {
+            state.ime.reset();
+            (
+                format!(
+                    "{{\"ok\":true,\"consumed\":false,\"direct\":{},\"live\":{},\"preedit\":\"\",\"cursor\":0,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[],\"selected\":0}}\n",
+                    state.ime.script_mode() == InputScriptMode::Direct,
+                    state.ime.live_conversion()
+                ),
+                false,
+            )
+        }
+        "surrounding" => {
+            let text = extract_json_string_field(trimmed, "text").unwrap_or_default();
+            let cursor_byte = parse_u64_field(trimmed, "cursor_byte").unwrap_or(0) as usize;
+            let anchor_byte = parse_u64_field(trimmed, "anchor_byte")
+                .map(|v| v as usize)
+                .unwrap_or(cursor_byte);
+            state
+                .ime
+                .set_surrounding_text_with_anchor(&text, cursor_byte, anchor_byte);
+            ("{\"ok\":true}\n".to_string(), false)
+        }
+        "key" => {
+            let ch_str = extract_json_string_field(trimmed, "char").unwrap_or_default();
+            if let Some(ch) = ch_str.chars().next() {
+                let out = state.ime.handle_key(KeyEvent::Char(ch));
+                if out.commit.is_some() {
+                    let _ = state.ime.memory.save_tsv(&state.memory_path);
+                }
+                (format_output_json(&out), false)
+            } else {
+                ("{\"ok\":false,\"error\":\"missing char\"}\n".to_string(), false)
+            }
+        }
+        "special" => {
+            let key_name = extract_json_string_field(trimmed, "key").unwrap_or_default();
+            let sk = match key_name.as_str() {
+                "Space" => Some(SpecialKey::Space),
+                "Enter" => Some(SpecialKey::Enter),
+                "Backspace" => Some(SpecialKey::Backspace),
+                "Delete" => Some(SpecialKey::Delete),
+                "Home" => Some(SpecialKey::Home),
+                "End" => Some(SpecialKey::End),
+                "Escape" => Some(SpecialKey::Escape),
+                "Tab" => Some(SpecialKey::Tab),
+                "Up" => Some(SpecialKey::Up),
+                "Down" => Some(SpecialKey::Down),
+                "PageUp" => Some(SpecialKey::PageUp),
+                "PageDown" => Some(SpecialKey::PageDown),
+                "Left" => Some(SpecialKey::Left),
+                "Right" => Some(SpecialKey::Right),
+                "ShiftLeft" => Some(SpecialKey::ShiftLeft),
+                "ShiftRight" => Some(SpecialKey::ShiftRight),
+                "F6" => Some(SpecialKey::F6),
+                "F7" => Some(SpecialKey::F7),
+                "F8" => Some(SpecialKey::F8),
+                "F9" => Some(SpecialKey::F9),
+                "F10" => Some(SpecialKey::F10),
+                "ToggleMode" => Some(SpecialKey::ToggleMode),
+                "SetHiragana" => Some(SpecialKey::SetHiragana),
+                "SetDirect" => Some(SpecialKey::SetDirect),
+                "ToggleLive" => Some(SpecialKey::ToggleLive),
+                "Reconvert" => Some(SpecialKey::Reconvert),
+                _ => None,
+            };
+            if let Some(key) = sk {
+                let out = state.ime.handle_key(KeyEvent::Special(key));
+                if out.commit.is_some() {
+                    let _ = state.ime.memory.save_tsv(&state.memory_path);
+                }
+                (format_output_json(&out), false)
+            } else {
+                (
+                    "{\"ok\":false,\"error\":\"unknown special key\"}\n".to_string(),
+                    false,
+                )
+            }
+        }
+        "select" => {
+            let idx = parse_u64_field(trimmed, "index").unwrap_or(0) as usize;
+            let out = state.ime.select_candidate(idx);
+            if out.commit.is_some() {
+                let _ = state.ime.memory.save_tsv(&state.memory_path);
+            }
+            (format_output_json(&out), false)
+        }
+        _ => ("{\"ok\":false,\"error\":\"unknown op\"}\n".to_string(), false),
+    }
+}
+
+fn handle_client_thread(
+    stream: UnixStream,
+    shared: Arc<Mutex<DaemonState>>,
+    shutdown_flag: Arc<AtomicBool>,
+    socket_path: PathBuf,
+) {
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let reader = BufReader::new(stream);
+
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (resp, should_shutdown) = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            process_request_line(trimmed, &mut guard, &shutdown_flag)
+        };
+        if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
+            break;
+        }
+        if should_shutdown {
+            // Wake main accept() loop immediately.
+            let _ = UnixStream::connect(&socket_path);
+            break;
+        }
+    }
+}
+
+fn load_dict_and_conn(mozc_dir: &Path, user_dict_path: &Path) -> (Dictionary, Option<Arc<ConnectionMatrix>>) {
+    let dict_bin = mozc_dir.join(".linuxime_dict.bin");
+    let mut dict = if dict_bin.exists() {
+        Dictionary::load_bin(&dict_bin).unwrap_or_else(|_| {
+            let d = Dictionary::load_mozc_dir(mozc_dir, Some(24))
+                .expect("failed to load Mozc OSS dictionary");
+            let _ = d.save_bin(&dict_bin);
+            d
+        })
+    } else {
+        let d = Dictionary::load_mozc_dir(mozc_dir, Some(24))
+            .expect("failed to load Mozc OSS dictionary");
+        let _ = d.save_bin(&dict_bin);
+        d
+    };
+    if user_dict_path.exists() {
+        match dict.merge_user_tsv(user_dict_path) {
+            Ok(n) => eprintln!(
+                "[linuxime-daemon] Merged {n} user dictionary entries from {}",
+                user_dict_path.display()
+            ),
+            Err(e) => eprintln!("[linuxime-daemon] Warning: failed to load user dict: {e}"),
+        }
+    }
+    let conn_path = mozc_dir.join("connection_single_column.txt");
+    let conn_bin = mozc_dir.join(".linuxime_conn.bin");
+    let conn = if conn_bin.exists() {
+        ConnectionMatrix::load_bin(&conn_bin)
+            .ok()
+            .or_else(|| ConnectionMatrix::load_mozc(&conn_path).ok())
+            .map(Arc::new)
+    } else if conn_path.exists() {
+        let m = ConnectionMatrix::load_mozc(&conn_path).expect("failed to load connection matrix");
+        let _ = m.save_bin(&conn_bin);
+        Some(Arc::new(m))
+    } else {
+        None
+    };
+    (dict, conn)
+}
+
+fn main() {
+    let mut socket_path = default_socket_path();
+    let mut memory_path = default_memory_path();
+    let mut user_dict_path = default_user_dict_path();
+    let mut config_path = default_config_path();
+    let mut mozc_dir = PathBuf::from("data/external/mozc");
+    let mut model_path = PathBuf::from("models/zenz-v3.2-small-patched.gguf");
+    let mut fast_model_path = PathBuf::from("models/zenz-v3.2-xsmall-patched.gguf");
+    let mut llama_bin = PathBuf::from("bin/llama/llama-server");
+    let mut llama_lib = PathBuf::from("bin/llama");
+    let mut port: u16 = 18089;
+    let mut fast_port: u16 = 18090;
+    let mut threads_override: Option<usize> = None;
+    let mut live_override: Option<bool> = None;
+    let mut disable_fast = false;
+
+    let args: Vec<String> = env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" if i + 1 < args.len() => { socket_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--memory" if i + 1 < args.len() => { memory_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--user-dict" if i + 1 < args.len() => { user_dict_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--config" if i + 1 < args.len() => { config_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--mozc" if i + 1 < args.len() => { mozc_dir = PathBuf::from(&args[i + 1]); i += 2; }
+            "--model" if i + 1 < args.len() => { model_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--fast-model" if i + 1 < args.len() => { fast_model_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--llama-bin" if i + 1 < args.len() => { llama_bin = PathBuf::from(&args[i + 1]); i += 2; }
+            "--llama-lib" if i + 1 < args.len() => { llama_lib = PathBuf::from(&args[i + 1]); i += 2; }
+            "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(18089); i += 2; }
+            "--fast-port" if i + 1 < args.len() => { fast_port = args[i + 1].parse().unwrap_or(18090); i += 2; }
+            "--threads" if i + 1 < args.len() => { threads_override = args[i + 1].parse().ok(); i += 2; }
+            "--no-live" => { live_override = Some(false); i += 1; }
+            "--single-model" => { disable_fast = true; i += 1; }
+            _ => { i += 1; }
+        }
+    }
+
+    let mut config = if config_path.exists() {
+        match Config::load(&config_path) {
+            Ok(c) => {
+                eprintln!("[linuxime-daemon] Loaded config from {}", config_path.display());
+                c
+            }
+            Err(e) => {
+                eprintln!("[linuxime-daemon] Warning: failed to read config: {e}");
+                Config::default()
+            }
+        }
+    } else {
+        Config::default()
+    };
+    if let Some(t) = threads_override {
+        config.threads = t;
+    }
+    if let Some(l) = live_override {
+        config.live_conversion = l;
+    }
+    let threads = config.threads;
+    let live_default = config.live_conversion;
+
+    let t0 = Instant::now();
+    let (dict, conn) = load_dict_and_conn(&mozc_dir, &user_dict_path);
+    eprintln!(
+        "[linuxime-daemon] Loaded Mozc dict ({} entries) + matrix in {:.2}s",
+        dict.entry_count(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let main_server = ZenzServer::spawn(&llama_bin, &llama_lib, &model_path, port, threads)
+        .expect("failed to start main llama-server");
+    eprintln!(
+        "[linuxime-daemon] Main model ({}) ready on port {port} (threads={threads})",
+        model_path.display()
+    );
+
+    let main_client = main_server
+        .client()
+        .with_branching(config.max_branches, config.branch_margin);
+
+    let (_fast_guard, backend, is_cascade) = if !disable_fast && fast_model_path.exists() {
+        let fast_server =
+            ZenzServer::spawn(&llama_bin, &llama_lib, &fast_model_path, fast_port, threads)
+                .expect("failed to start fast llama-server");
+        eprintln!(
+            "[linuxime-daemon] Fast live-draft model ({}) ready on port {fast_port} (CascadeZenz enabled)",
+            fast_model_path.display()
+        );
+        let cascade = CascadeZenz::new(fast_server.client(), main_client);
+        (Some(fast_server), BackendReranker::Cascade(cascade), true)
+    } else {
+        (None, BackendReranker::Single(main_client), false)
+    };
+
+    let mut conv = Converter::new(dict, backend);
+    if let Some(m) = conn {
+        conv = conv.with_connection_matrix(m);
+    }
+    let mut ime = ImeState::new(conv);
+    ime.apply_config(config);
+    if memory_path.exists() {
+        match LearningMemory::load_tsv(&memory_path) {
+            Ok(mem) => {
+                eprintln!(
+                    "[linuxime-daemon] Restored learning memory from {}",
+                    memory_path.display()
+                );
+                ime.memory = mem;
+            }
+            Err(e) => eprintln!("[linuxime-daemon] Warning: failed to load memory: {e}"),
+        }
+    }
+
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    let listener = UnixListener::bind(&socket_path).expect("failed to bind Unix socket");
+    let _ = listener.set_nonblocking(false);
+    eprintln!(
+        "[linuxime-daemon] Listening on {} (multi-client, live_conversion={live_default})",
+        socket_path.display()
+    );
+
+    let shared = Arc::new(Mutex::new(DaemonState {
+        ime,
+        sessions: SessionManager::new(),
+        memory_path,
+        user_dict_path,
+        config_path,
+        is_cascade,
+    }));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+
+    for stream in listener.incoming() {
+        if shutdown_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        match stream {
+            Ok(s) => {
+                if shutdown_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let shared_c = Arc::clone(&shared);
+                let flag_c = Arc::clone(&shutdown_flag);
+                let sock_c = socket_path.clone();
+                thread::spawn(move || handle_client_thread(s, shared_c, flag_c, sock_c));
+            }
+            Err(e) => {
+                eprintln!("[linuxime-daemon] Accept error: {e}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&socket_path);
+    eprintln!("[linuxime-daemon] Shutdown complete.");
+}

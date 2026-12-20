@@ -1,0 +1,9 @@
+[package]
+name = "linuxime-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Evaluation and benchmarking harness for linuxime-core (Acc@1, CER, latency)."
+
+[dependencies]
+linuxime-core = { path = "../core" }

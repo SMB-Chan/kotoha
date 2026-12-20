@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.LinuxIme</name>
+    <description>linuxime Neural Japanese IME (Mozc + Zenz GGUF)</description>
+    <exec>__EXEC_PATH__ --ibus</exec>
+    <version>0.1.0</version>
+    <author>linuxime</author>
+    <license>MIT OR Apache-2.0</license>
+    <homepage></homepage>
+    <textdomain>linuxime</textdomain>
+    <engines>
+        <engine>
+            <name>linuxime</name>
+            <language>ja</language>
+            <license>MIT OR Apache-2.0</license>
+            <author>linuxime</author>
+            <layout>default</layout>
+            <longname>linuxime (Neural)</longname>
+            <description>Context-aware neural Japanese IME powered by Rust + Mozc + Zenz v3.2</description>
+            <rank>90</rank>
+            <symbol>あ</symbol>
+        </engine>
+    </engines>
+</component>

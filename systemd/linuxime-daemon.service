@@ -1,0 +1,13 @@
+[Unit]
+Description=linuxime Neural Japanese IME Daemon (Mozc + Zenz v3.2 Cascade)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/apple/デスクトップ/linuxime
+ExecStart=/home/apple/デスクトップ/linuxime/target/release/linuxime-daemon --threads 2
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Unified CLI entrypoint for linuxime (symlink to ~/.local/bin/linuxime via `./linuxime install-cli`)
+set -euo pipefail
+
+# Resolve symlinks so `~/.local/bin/linuxime` finds the real repository directory.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+SOCK="${LINUXIME_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/linuxime.sock}"
+
+usage() {
+    cat << 'EOF'
+linuxime — Neural Japanese IME for Linux (Mozc + Zenz v3.2 Cascade)
+
+Usage:
+  linuxime start                     Start daemon + live IBus bridge (no sudo)
+  linuxime restart                   Restart daemon + IBus bridge cleanly
+  linuxime stop                      Stop linuxime and switch back to mozc-on
+  linuxime status                    Show daemon, dictionary, learning, and IBus status
+  linuxime doctor                    Run full health & live conversion latency diagnostics
+  linuxime reload                    Hot-reload ~/.config/linuxime/config.toml & user_dict.tsv
+  linuxime settings                  Launch native GTK4 + Libadwaita Settings GUI
+  linuxime add <reading> <surface>   Add a word to user dictionary live
+  linuxime import-dict <file.tsv>    Import Mozc / Google IME user dictionary TSV
+  linuxime convert [--ctx <L>] <R>   One-shot neural conversion via running daemon
+  linuxime autostart <on|off>        Enable/disable login autostart & GNOME app launcher
+  linuxime bench                     Run 200-item AJIMEE-Bench accuracy & latency suite
+  linuxime install-cli               Symlink this CLI to ~/.local/bin/linuxime
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+    start)      exec "${REPO_DIR}/ibus/run.sh" "$@" ;;
+    restart)    exec "${REPO_DIR}/ibus/run.sh" --restart "$@" ;;
+    stop)       exec "${REPO_DIR}/ibus/stop.sh" "$@" ;;
+    status)     exec "${REPO_DIR}/ibus/status.sh" "$@" ;;
+    doctor)     exec "${REPO_DIR}/ibus/doctor.sh" "$@" ;;
+    reload)     exec "${REPO_DIR}/ibus/reload.sh" "$@" ;;
+    settings|gui)
+        exec python3 "${REPO_DIR}/gui/linuxime_settings.py" "$@"
+        ;;
+    add)        exec "${REPO_DIR}/ibus/add_word.sh" "$@" ;;
+    import-dict)
+        SRC="${1:-}"
+        if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+            echo "Usage: linuxime import-dict <mozc_or_google_ime_export.tsv>" >&2
+            exit 1
+        fi
+        python3 - "${SRC}" "${SOCK}" << 'PY'
+import json, socket, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+sock_path = sys.argv[2]
+dst = Path.home() / ".config" / "linuxime" / "user_dict.tsv"
+dst.parent.mkdir(parents=True, exist_ok=True)
+
+existing = set()
+rows = []
+if dst.exists():
+    for raw in dst.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = line.split("\t")
+        if len(p) >= 2:
+            pair = (p[0].strip(), p[1].strip())
+            existing.add(pair)
+            rows.append(pair)
+
+added = 0
+for raw in src.read_text(encoding="utf-8", errors="ignore").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or line.startswith("!"):
+        continue
+    p = line.split("\t")
+    if len(p) >= 2 and p[0].strip() and p[1].strip():
+        pair = (p[0].strip(), p[1].strip())
+        if pair not in existing:
+            existing.add(pair)
+            rows.append(pair)
+            added += 1
+
+lines = ["# reading\tsurface\tpos\tcost"] + [f"{r}\t{s}\tnoun\t1500" for r, s in rows]
+dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+print(f"Imported {added} new entries into {dst} (total={len(rows)}).")
+
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    s.connect(sock_path)
+    s.sendall(b'{"op":"reload"}\n')
+    print("Daemon reload:", s.recv(1024).decode("utf-8").strip())
+except Exception:
+    print("(Daemon not running; entries will load on next start.)")
+PY
+        ;;
+    convert)
+        CTX=""
+        if [ "${1:-}" = "--ctx" ] && [ $# -ge 3 ]; then
+            CTX="$2"
+            shift 2
+        fi
+        READING="${1:-}"
+        if [ -z "$READING" ]; then
+            echo "Usage: linuxime convert [--ctx <left_context>] <hiragana_reading>" >&2
+            exit 1
+        fi
+        python3 - "${SOCK}" "${CTX}" "${READING}" << 'PY'
+import json, socket, sys
+sock_path, ctx, reading = sys.argv[1], sys.argv[2], sys.argv[3]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(sock_path)
+s.sendall((json.dumps({"op": "convert_preview", "context": ctx, "reading": reading}, ensure_ascii=False) + "\n").encode("utf-8"))
+resp = json.loads(s.recv(8192).decode("utf-8"))
+cands = resp.get("candidates", [])
+if cands:
+    print(f"{cands[0]}  ({resp.get('ms', 0):.1f} ms)")
+    if len(cands) > 1:
+        print("  alts:", " / ".join(cands[1:6]))
+else:
+    print("(no candidates)")
+PY
+        ;;
+    autostart)
+        case "${1:-}" in
+            on)  exec "${REPO_DIR}/ibus/enable_autostart.sh" ;;
+            off) exec "${REPO_DIR}/ibus/disable_autostart.sh" ;;
+            *)   echo "Usage: linuxime autostart <on|off>" >&2; exit 1 ;;
+        esac
+        ;;
+    bench)
+        cd "${REPO_DIR}"
+        exec cargo run --release -p linuxime-eval -- --ajimee \
+            data/external/ajimee_v1.json \
+            data/external/mozc \
+            models/zenz-v3.2-small-patched.gguf
+        ;;
+    install-cli)
+        mkdir -p "${HOME}/.local/bin"
+        ln -sf "${REPO_DIR}/linuxime" "${HOME}/.local/bin/linuxime"
+        echo "Installed symlink: ${HOME}/.local/bin/linuxime -> ${REPO_DIR}/linuxime"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: ${cmd}" >&2
+        usage
+        exit 1
+        ;;
+esac

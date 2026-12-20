@@ -1,0 +1,10 @@
+# Example configuration for linuxime
+# Copy to ~/.config/linuxime/config.toml to customize.
+live_conversion = true
+shift_english_mode = true  # Shift+Letter enters inline English word (Rust, GitHub, API) without switching modes
+emoji_candidates = true    # Append curated emoji candidates after kanji (e.g. かんりょう -> ✅)
+punctuation = "jp"      # jp (、。) | en (，．) | mixed (、．)
+space_width = "half"    # half ( ) | full (　)
+threads = 2
+max_branches = 2
+branch_margin = 2.2

@@ -1,0 +1,8 @@
+/target/
+/bin/
+/models/
+/data/external/
+/fcitx5/build/
+__pycache__/
+*.pyc
+*.bin
