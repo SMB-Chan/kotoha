@@ -18,7 +18,9 @@
             <longname>Kotoha (ことは)</longname>
             <description>文脈理解ニューラル日本語IME（Rust + Mozc + Zenz v3.2）</description>
             <rank>99</rank>
+            <icon_prop_key>InputMode</icon_prop_key>
             <symbol>言</symbol>
+            <setup>/usr/local/bin/ibus-engine-kotoha --settings</setup>
         </engine>
     </engines>
 </component>

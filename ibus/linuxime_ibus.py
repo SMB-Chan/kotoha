@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import gi
@@ -90,7 +91,20 @@ class DaemonClient:
             s.connect(self.path)
         except Exception:
             s.close()
-            self._maybe_autostart_daemon()
+            if not self._daemon_spawned:
+                self._maybe_autostart_daemon()
+                # Give a newly spawned daemon a brief moment to bind its socket.
+                for _ in range(10):
+                    time.sleep(0.08)
+                    s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s2.settimeout(5.0)
+                    try:
+                        s2.connect(self.path)
+                        self.sock = s2
+                        self.rfile = s2.makefile("r", encoding="utf-8")
+                        return
+                    except Exception:
+                        s2.close()
             raise
         self.sock = s
         self.rfile = s.makefile("r", encoding="utf-8")
@@ -373,6 +387,12 @@ class LinuxImeEngine(IBus.Engine):
 
 
 def main():
+    if "--settings" in sys.argv:
+        settings_py = REPO_DIR / "gui" / "linuxime_settings.py"
+        if settings_py.exists():
+            os.execv(sys.executable, [sys.executable, str(settings_py)])
+        sys.exit(1)
+
     IBus.init()
     bus = IBus.Bus()
     if not bus.is_connected():
@@ -384,6 +404,15 @@ def main():
     factory.add_engine("linuxime", LinuxImeEngine)
 
     if "--ibus" in sys.argv:
+        # Warm up linuxime-daemon in the background if it is not already listening.
+        probe = DaemonClient(SOCKET_PATH)
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.3)
+            s.connect(SOCKET_PATH)
+            s.close()
+        except Exception:
+            probe._maybe_autostart_daemon()
         bus.request_name("org.freedesktop.IBus.Kotoha", 0)
     else:
         component = IBus.Component.new(
@@ -413,6 +442,7 @@ def main():
         print("[kotoha-ibus] Registered live engine 'kotoha' on IBus bus.", flush=True)
 
     loop = GLib.MainLoop()
+    bus.connect("disconnected", lambda _bus: loop.quit())
     try:
         loop.run()
     except KeyboardInterrupt:
