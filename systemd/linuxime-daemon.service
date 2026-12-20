@@ -1,11 +1,12 @@
 [Unit]
-Description=linuxime Neural Japanese IME Daemon (Mozc + Zenz v3.2 Cascade)
+Description=Kotoha (ことは) Neural Japanese IME Daemon (Mozc + Zenz v3.2 Cascade)
 After=graphical-session.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/apple/デスクトップ/linuxime
-ExecStart=/home/apple/デスクトップ/linuxime/target/release/linuxime-daemon --threads 2
+# Template unit — run `./kotoha autostart on` to generate a user unit with your exact install path.
+WorkingDirectory=%h/kotoha
+ExecStart=%h/kotoha/target/release/linuxime-daemon --threads 2
 Restart=on-failure
 RestartSec=2
 

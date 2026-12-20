@@ -14,8 +14,10 @@ jobs:
         run: |
           cargo test --workspace
           cargo build --release --workspace
-      - name: Python syntax checks (IBus bridge, GTK4 GUI, GGUF patcher)
-        run: python3 -m py_compile ibus/linuxime_ibus.py gui/linuxime_settings.py scripts/patch_zenz_gguf.py
+      - name: Python & XML/SVG syntax checks
+        run: |
+          python3 -m py_compile ibus/linuxime_ibus.py gui/linuxime_settings.py scripts/patch_zenz_gguf.py
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('ibus/kotoha.xml'); ET.parse('assets/kotoha.svg')"
       - name: C++17 Fcitx5 daemon client unit tests
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror fcitx5/tests/test_daemon_client.cpp -o /tmp/test_linuxime_cpp
