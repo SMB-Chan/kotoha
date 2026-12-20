@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+    <name>org.freedesktop.IBus.Kotoha</name>
+    <description>Kotoha (ことは) Neural Japanese IME (Mozc + Zenz v3.2)</description>
+    <exec>/usr/local/bin/ibus-engine-kotoha --ibus</exec>
+    <version>0.1.0</version>
+    <author>Kotoha / linuxime</author>
+    <license>MIT OR Apache-2.0</license>
+    <homepage></homepage>
+    <textdomain>kotoha</textdomain>
+    <engines>
+        <engine>
+            <name>kotoha</name>
+            <language>ja</language>
+            <license>MIT OR Apache-2.0</license>
+            <author>Kotoha / linuxime</author>
+            <layout>default</layout>
+            <longname>Kotoha (ことは)</longname>
+            <description>文脈理解ニューラル日本語IME（Rust + Mozc + Zenz v3.2）</description>
+            <rank>99</rank>
+            <symbol>言</symbol>
+        </engine>
+    </engines>
+</component>

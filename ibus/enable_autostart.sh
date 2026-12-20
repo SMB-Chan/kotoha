@@ -9,17 +9,17 @@ SYSTEMD_DIR="${HOME}/.config/systemd/user"
 mkdir -p "${AUTOSTART_DIR}" "${APPS_DIR}" "${SYSTEMD_DIR}"
 chmod +x "${REPO_DIR}/gui/linuxime_settings.py" "${REPO_DIR}/ibus/run.sh" "${REPO_DIR}/ibus/stop.sh"
 
-# 1. Desktop app launcher (appears in GNOME Activities / App Grid as "linuxime 設定")
+# 1. Desktop app launcher (appears in GNOME Activities / App Grid as "Kotoha 設定")
 cat > "${APPS_DIR}/linuxime-settings.desktop" << EOF
 [Desktop Entry]
 Type=Application
-Name=linuxime 設定
-Comment=Neural Japanese IME (Mozc + Zenz v3.2) Settings & User Dictionary
+Name=Kotoha (ことは) 設定
+Comment=Kotoha Neural Japanese IME (Mozc + Zenz v3.2) Settings & User Dictionary
 Exec=python3 "${REPO_DIR}/gui/linuxime_settings.py"
 Icon=preferences-desktop-locale
 Terminal=false
 Categories=Settings;System;Utility;
-Keywords=IME;Japanese;日本語;辞書;linuxime;
+Keywords=Kotoha;ことは;IME;Japanese;日本語;辞書;linuxime;
 EOF
 
 # 2. Desktop autostart (starts daemon + live IBus bridge on GNOME login, no sudo needed)

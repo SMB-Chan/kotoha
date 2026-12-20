@@ -1,6 +1,13 @@
-# linuxime
+# Kotoha（ことは / `linuxime`）
 
-変換精度を最優先にした、Linux向け次世代日本語IMEのコアエンジン開発プロジェクトです。
+変換精度を最優先にゼロから設計した、Linux 向け次世代ニューラル日本語 IME です。
+
+* **GNOME 上部バーの `mozc` を `Kotoha (ことは)`（`言`）へ切り替える手順**:
+  ```bash
+  sudo ./ibus/install_system.sh   # 初回のみ: /usr/share/ibus/component/kotoha.xml を登録
+  ./kotoha topbar on              # GNOME 上部バーを Kotoha (言) へ切替（Mozcもバックアップ保持）
+  # 戻すとき: ./kotoha topbar off
+  ```
 
 ## 設計方針
 

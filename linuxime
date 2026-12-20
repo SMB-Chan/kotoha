@@ -14,22 +14,23 @@ SOCK="${LINUXIME_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/linuxime.sock}"
 
 usage() {
     cat << 'EOF'
-linuxime — Neural Japanese IME for Linux (Mozc + Zenz v3.2 Cascade)
+Kotoha（ことは / linuxime）— Neural Japanese IME for Linux (Mozc + Zenz v3.2 Cascade)
 
 Usage:
-  linuxime start                     Start daemon + live IBus bridge (no sudo)
-  linuxime restart                   Restart daemon + IBus bridge cleanly
-  linuxime stop                      Stop linuxime and switch back to mozc-on
-  linuxime status                    Show daemon, dictionary, learning, and IBus status
-  linuxime doctor                    Run full health & live conversion latency diagnostics
-  linuxime reload                    Hot-reload ~/.config/linuxime/config.toml & user_dict.tsv
-  linuxime settings                  Launch native GTK4 + Libadwaita Settings GUI
-  linuxime add <reading> <surface>   Add a word to user dictionary live
-  linuxime import-dict <file.tsv>    Import Mozc / Google IME user dictionary TSV
-  linuxime convert [--ctx <L>] <R>   One-shot neural conversion via running daemon
-  linuxime autostart <on|off>        Enable/disable login autostart & GNOME app launcher
-  linuxime bench                     Run 200-item AJIMEE-Bench accuracy & latency suite
-  linuxime install-cli               Symlink this CLI to ~/.local/bin/linuxime
+  kotoha start                     Start daemon + live IBus bridge (no sudo)
+  kotoha restart                   Restart daemon + IBus bridge cleanly
+  kotoha stop                      Stop Kotoha and switch back to mozc-on
+  kotoha topbar <on|off>           Switch GNOME top bar between Kotoha (言) and Mozc
+  kotoha status                    Show daemon, dictionary, learning, and IBus status
+  kotoha doctor                    Run full health & live conversion latency diagnostics
+  kotoha reload                    Hot-reload ~/.config/linuxime/config.toml & user_dict.tsv
+  kotoha settings                  Launch native GTK4 + Libadwaita Settings GUI
+  kotoha add <reading> <surface>   Add a word to user dictionary live
+  kotoha import-dict <file.tsv>    Import Mozc / Google IME user dictionary TSV
+  kotoha convert [--ctx <L>] <R>   One-shot neural conversion via running daemon
+  kotoha autostart <on|off>        Enable/disable login autostart & GNOME app launcher
+  kotoha bench                     Run 200-item AJIMEE-Bench accuracy & latency suite
+  kotoha install-cli               Symlink `kotoha` & `linuxime` to ~/.local/bin/
 EOF
 }
 
@@ -40,6 +41,7 @@ case "$cmd" in
     start)      exec "${REPO_DIR}/ibus/run.sh" "$@" ;;
     restart)    exec "${REPO_DIR}/ibus/run.sh" --restart "$@" ;;
     stop)       exec "${REPO_DIR}/ibus/stop.sh" "$@" ;;
+    topbar)     exec "${REPO_DIR}/ibus/switch_topbar.sh" "$@" ;;
     status)     exec "${REPO_DIR}/ibus/status.sh" "$@" ;;
     doctor)     exec "${REPO_DIR}/ibus/doctor.sh" "$@" ;;
     reload)     exec "${REPO_DIR}/ibus/reload.sh" "$@" ;;
@@ -146,8 +148,9 @@ PY
         ;;
     install-cli)
         mkdir -p "${HOME}/.local/bin"
+        ln -sf "${REPO_DIR}/linuxime" "${HOME}/.local/bin/kotoha"
         ln -sf "${REPO_DIR}/linuxime" "${HOME}/.local/bin/linuxime"
-        echo "Installed symlink: ${HOME}/.local/bin/linuxime -> ${REPO_DIR}/linuxime"
+        echo "Installed symlinks: ~/.local/bin/kotoha & ~/.local/bin/linuxime"
         ;;
     -h|--help|help)
         usage

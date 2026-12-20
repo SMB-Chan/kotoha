@@ -35,19 +35,19 @@ fi
 # Restart live IBus component bridge (no sudo and no ibus restart needed).
 pkill -f "linuxime_ibus.py" 2>/dev/null || true
 sleep 0.2
-echo "Registering live IBus engine 'linuxime'..."
+echo "Registering live IBus engine 'kotoha' (ことは)..."
 LINUXIME_SOCKET="${SOCK}" nohup python3 "${REPO_DIR}/ibus/linuxime_ibus.py" > "${IBUS_LOG}" 2>&1 < /dev/null &
 
 for i in $(seq 1 20); do
-    if python3 -c "import gi,sys; gi.require_version('IBus','1.0'); from gi.repository import IBus; IBus.init(); b=IBus.Bus(); sys.exit(0 if b.is_connected() and b.set_global_engine('linuxime') else 1)" 2>/dev/null; then
-        CUR=$(python3 -c "import gi; gi.require_version('IBus','1.0'); from gi.repository import IBus; IBus.init(); b=IBus.Bus(); e=b.get_global_engine(); print(e.get_name() if e else 'unknown')" 2>/dev/null || echo "linuxime")
+    if python3 -c "import gi,sys; gi.require_version('IBus','1.0'); from gi.repository import IBus; IBus.init(); b=IBus.Bus(); sys.exit(0 if b.is_connected() and b.set_global_engine('kotoha') else 1)" 2>/dev/null; then
+        CUR=$(python3 -c "import gi; gi.require_version('IBus','1.0'); from gi.repository import IBus; IBus.init(); b=IBus.Bus(); e=b.get_global_engine(); print(e.get_name() if e else 'unknown')" 2>/dev/null || echo "kotoha")
         echo "Switched active IBus engine to: ${CUR}"
         exit 0
     fi
     sleep 0.25
 done
 
-echo "Warning: failed to switch active IBus engine to 'linuxime'. Check logs:"
+echo "Warning: failed to switch active IBus engine to 'kotoha'. Check logs:"
 echo "  ${DAEMON_LOG}"
 echo "  ${IBUS_LOG}"
 exit 1

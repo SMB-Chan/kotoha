@@ -135,7 +135,7 @@ def load_memory_corrections_offline() -> list[dict]:
 
 class LinuxImeSettingsWindow(Adw.PreferencesWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="linuxime 設定")
+        super().__init__(application=app, title="Kotoha (ことは) 設定")
         self.set_default_size(680, 560)
         self.set_search_enabled(True)
         self.cfg = load_config()

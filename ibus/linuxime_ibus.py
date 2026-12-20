@@ -58,13 +58,40 @@ class DaemonClient:
         self.path = path
         self.sock = None
         self.rfile = None
+        self._daemon_spawned = False
+
+    def _maybe_autostart_daemon(self):
+        if self._daemon_spawned:
+            return
+        daemon_bin = REPO_DIR / "target" / "release" / "linuxime-daemon"
+        if not daemon_bin.exists():
+            return
+        self._daemon_spawned = True
+        log_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "linuxime-daemon.log")
+        try:
+            with open(log_path, "ab") as logf:
+                subprocess.Popen(
+                    [str(daemon_bin), "--socket", self.path],
+                    cwd=str(REPO_DIR),
+                    stdin=subprocess.DEVNULL,
+                    stdout=logf,
+                    stderr=logf,
+                    start_new_session=True,
+                )
+        except Exception:
+            pass
 
     def _ensure_connected(self):
         if self.sock is not None:
             return
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(5.0)
-        s.connect(self.path)
+        try:
+            s.connect(self.path)
+        except Exception:
+            s.close()
+            self._maybe_autostart_daemon()
+            raise
         self.sock = s
         self.rfile = s.makefile("r", encoding="utf-8")
 
@@ -115,14 +142,15 @@ class LinuxImeEngine(IBus.Engine):
         self.mode_prop = IBus.Property.new(
             "InputMode",
             IBus.PropType.NORMAL,
-            IBus.Text.new_from_string("あ"),
+            IBus.Text.new_from_string("Kotoha (あ)"),
             "",
-            IBus.Text.new_from_string("Input Mode (あ / A)"),
+            IBus.Text.new_from_string("Kotoha 入力モード (言 / A)"),
             True,
             True,
             IBus.PropState.UNCHECKED,
             None,
         )
+        self.mode_prop.set_symbol(IBus.Text.new_from_string("言"))
         self.live_prop = IBus.Property.new(
             "LiveConversion",
             IBus.PropType.TOGGLE,
@@ -137,9 +165,9 @@ class LinuxImeEngine(IBus.Engine):
         self.settings_prop = IBus.Property.new(
             "OpenSettings",
             IBus.PropType.NORMAL,
-            IBus.Text.new_from_string("設定・辞書を開く..."),
+            IBus.Text.new_from_string("Kotoha 設定・辞書を開く..."),
             "preferences-system",
-            IBus.Text.new_from_string("Open linuxime GTK4 Settings"),
+            IBus.Text.new_from_string("Open Kotoha GTK4 Settings"),
             True,
             True,
             IBus.PropState.UNCHECKED,
@@ -158,9 +186,10 @@ class LinuxImeEngine(IBus.Engine):
         if direct == self.direct_mode:
             return
         self.direct_mode = direct
-        label = "A" if direct else "あ"
+        symbol = "A" if direct else "言"
+        label = "Kotoha (直接入力 A)" if direct else "Kotoha (ひらがな あ)"
         self.mode_prop.set_label(IBus.Text.new_from_string(label))
-        self.mode_prop.set_symbol(IBus.Text.new_from_string(label))
+        self.mode_prop.set_symbol(IBus.Text.new_from_string(symbol))
         self.update_property(self.mode_prop)
 
     def _update_live_indicator(self, live: bool):
@@ -351,36 +380,37 @@ def main():
         sys.exit(1)
 
     factory = IBus.Factory.new(bus.get_connection())
+    factory.add_engine("kotoha", LinuxImeEngine)
     factory.add_engine("linuxime", LinuxImeEngine)
 
     if "--ibus" in sys.argv:
-        bus.request_name("org.freedesktop.IBus.LinuxIme", 0)
+        bus.request_name("org.freedesktop.IBus.Kotoha", 0)
     else:
         component = IBus.Component.new(
-            "org.freedesktop.IBus.LinuxIme",
-            "linuxime neural Japanese IME",
+            "org.freedesktop.IBus.Kotoha",
+            "Kotoha (ことは) Neural Japanese IME",
             "0.1.0",
             "MIT OR Apache-2.0",
-            "linuxime",
+            "Kotoha",
             "",
             "",
-            "linuxime",
+            "kotoha",
         )
         engine_desc = IBus.EngineDesc.new(
-            "linuxime",
-            "linuxime (Neural)",
-            "Context-aware neural Japanese IME powered by Rust + Mozc + Zenz v3.2",
+            "kotoha",
+            "Kotoha (ことは)",
+            "文脈理解ニューラル日本語IME（Rust + Mozc + Zenz v3.2）",
             "ja",
             "MIT OR Apache-2.0",
-            "linuxime",
+            "Kotoha",
             "",
             "default",
         )
         component.add_engine(engine_desc)
         if not bus.register_component(component):
-            print("Failed to register linuxime component with IBus", file=sys.stderr)
+            print("Failed to register kotoha component with IBus", file=sys.stderr)
             sys.exit(1)
-        print("[linuxime-ibus] Registered live engine 'linuxime' on IBus bus.", flush=True)
+        print("[kotoha-ibus] Registered live engine 'kotoha' on IBus bus.", flush=True)
 
     loop = GLib.MainLoop()
     try:
