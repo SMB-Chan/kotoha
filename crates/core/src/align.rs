@@ -20,6 +20,9 @@ pub struct AlignmentScore {
     pub extra_surface_chars: usize,
     /// Exact Mozc word + `2672×2672` connection cost along the best aligned path.
     pub lattice_cost: i32,
+    /// First morpheme's Mozc `left_id` (used to score transition from `left_context`).
+    pub first_left_id: u16,
+    pub first_pos: Pos,
     /// Final morpheme's Mozc `right_id` (used to score transition into `right_context`).
     pub last_right_id: u16,
     pub last_pos: Pos,
@@ -34,6 +37,7 @@ struct AlignEdge {
     lid: u16,
     rid: u16,
     cost: i32,
+    is_rendaku: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +46,8 @@ struct Cell {
     dropped_r: u32,
     extra_s: u32,
     cost: i32,
+    first_lid: u16,
+    first_pos: Pos,
     last_rid: u16,
     last_pos: Pos,
 }
@@ -52,6 +58,8 @@ impl Cell {
         dropped_r: 0,
         extra_s: 0,
         cost: i32::MAX / 4,
+        first_lid: 0,
+        first_pos: Pos::Bos,
         last_rid: 0,
         last_pos: Pos::Bos,
     };
@@ -98,6 +106,7 @@ impl<'a> ReadingAligner<'a> {
                         lid,
                         rid,
                         cost,
+                        is_rendaku: false,
                     });
                 }
             });
@@ -129,6 +138,7 @@ impl<'a> ReadingAligner<'a> {
                                     lid,
                                     rid,
                                     cost: cost.saturating_add(600),
+                                    is_rendaku: true,
                                 });
                             }
                         },
@@ -179,6 +189,8 @@ impl<'a> ReadingAligner<'a> {
             dropped_r: 0,
             extra_s: 0,
             cost: 0,
+            first_lid: 0,
+            first_pos: Pos::Bos,
             last_rid: 0,
             last_pos: Pos::Bos,
         };
@@ -190,20 +202,33 @@ impl<'a> ReadingAligner<'a> {
                 if cur.unaligned == u32::MAX {
                     continue;
                 }
+                let at_start = r == 0 && s == 0;
 
                 // 1. Exact Mozc dictionary edges matching reading[r..] and surface[s..].
                 if r < r_len && s < s_len {
                     let s_tail = &surface[s_bytes[s]..];
                     for edge in &self.edges_at[r] {
+                        // Rendaku (連濁) only occurs inside compounds following a content morpheme,
+                        // never after particles (`は`, `が`, `を`, `も`) or punctuation (`、`, `「`).
+                        if edge.is_rendaku && !allows_following_rendaku(cur.last_pos) {
+                            continue;
+                        }
                         let next_s = s + edge.surface_chars;
                         if next_s <= s_len && s_tail.starts_with(&edge.surface) {
                             let tc =
                                 self.trans_cost(cur.last_pos, cur.last_rid, edge.pos, edge.lid);
+                            let (first_lid, first_pos) = if at_start {
+                                (edge.lid, edge.pos)
+                            } else {
+                                (cur.first_lid, cur.first_pos)
+                            };
                             let cand = Cell {
                                 unaligned: cur.unaligned,
                                 dropped_r: cur.dropped_r,
                                 extra_s: cur.extra_s,
                                 cost: cur.cost.saturating_add(tc).saturating_add(edge.cost),
+                                first_lid,
+                                first_pos,
                                 last_rid: edge.rid,
                                 last_pos: edge.pos,
                             };
@@ -226,11 +251,18 @@ impl<'a> ReadingAligner<'a> {
                         } else {
                             Pos::Other
                         };
+                        let (first_lid, first_pos) = if at_start {
+                            (0, next_pos)
+                        } else {
+                            (cur.first_lid, cur.first_pos)
+                        };
                         let cand = Cell {
                             unaligned: cur.unaligned,
                             dropped_r: cur.dropped_r,
                             extra_s: cur.extra_s,
                             cost: cur.cost.saturating_add(step_cost),
+                            first_lid,
+                            first_pos,
                             last_rid: 0,
                             last_pos: next_pos,
                         };
@@ -256,11 +288,18 @@ impl<'a> ReadingAligner<'a> {
                         let r_tail = &self.reading[self.r_bytes[r]..];
                         for dr in match_numeral_reading_chars(r_tail, &digits) {
                             if r + dr <= r_len {
+                                let (first_lid, first_pos) = if at_start {
+                                    (0, Pos::Noun)
+                                } else {
+                                    (cur.first_lid, cur.first_pos)
+                                };
                                 let cand = Cell {
                                     unaligned: cur.unaligned,
                                     dropped_r: cur.dropped_r,
                                     extra_s: cur.extra_s,
                                     cost: cur.cost.saturating_add(4400),
+                                    first_lid,
+                                    first_pos,
                                     last_rid: 0,
                                     last_pos: Pos::Noun,
                                 };
@@ -279,11 +318,18 @@ impl<'a> ReadingAligner<'a> {
                             if r_tail.starts_with(spoken) {
                                 let dr = spoken.chars().count();
                                 if r + dr <= r_len {
+                                    let (first_lid, first_pos) = if at_start {
+                                        (0, Pos::Noun)
+                                    } else {
+                                        (cur.first_lid, cur.first_pos)
+                                    };
                                     let cand = Cell {
                                         unaligned: cur.unaligned,
                                         dropped_r: cur.dropped_r,
                                         extra_s: cur.extra_s,
                                         cost: cur.cost.saturating_add(5800),
+                                        first_lid,
+                                        first_pos,
                                         last_rid: 0,
                                         last_pos: Pos::Noun,
                                     };
@@ -302,6 +348,8 @@ impl<'a> ReadingAligner<'a> {
                         dropped_r: cur.dropped_r,
                         extra_s: cur.extra_s,
                         cost: cur.cost.saturating_add(14_000),
+                        first_lid: cur.first_lid,
+                        first_pos: cur.first_pos,
                         last_rid: 0,
                         last_pos: Pos::Other,
                     };
@@ -318,6 +366,8 @@ impl<'a> ReadingAligner<'a> {
                         dropped_r: cur.dropped_r + 1,
                         extra_s: cur.extra_s,
                         cost: cur.cost.saturating_add(14_000),
+                        first_lid: cur.first_lid,
+                        first_pos: cur.first_pos,
                         last_rid: cur.last_rid,
                         last_pos: cur.last_pos,
                     };
@@ -334,6 +384,8 @@ impl<'a> ReadingAligner<'a> {
                         dropped_r: cur.dropped_r,
                         extra_s: cur.extra_s + 1,
                         cost: cur.cost.saturating_add(14_000),
+                        first_lid: cur.first_lid,
+                        first_pos: cur.first_pos,
                         last_rid: cur.last_rid,
                         last_pos: cur.last_pos,
                     };
@@ -355,6 +407,8 @@ impl<'a> ReadingAligner<'a> {
             dropped_reading_chars: end.dropped_r as usize,
             extra_surface_chars: end.extra_s as usize,
             lattice_cost: end.cost.saturating_add(eos),
+            first_left_id: end.first_lid,
+            first_pos: end.first_pos,
             last_right_id: end.last_rid,
             last_pos: end.last_pos,
         })
@@ -388,6 +442,14 @@ fn normalize_char_for_eq(ch: char) -> char {
 #[inline]
 fn char_phonetic_eq(r: char, s: char) -> bool {
     normalize_char_for_eq(r) == normalize_char_for_eq(s)
+}
+
+#[inline]
+fn allows_following_rendaku(prev_pos: Pos) -> bool {
+    matches!(
+        prev_pos,
+        Pos::Noun | Pos::Verb | Pos::Adj | Pos::Prefix | Pos::Suffix
+    )
 }
 
 #[inline]
@@ -749,9 +811,21 @@ mod tests {
         assert_eq!(a3.align("MI6").unwrap().unaligned_chars, 0);
         assert!(a3.align("MISIX").unwrap().unaligned_chars >= 1);
 
-        let dict_r =
-            Dictionary::from_tsv_str("しえん\t支援\tnoun\t3000\nしあい\t試合\tnoun\t3000\n");
+        let dict_r = Dictionary::from_tsv_str(
+            "しえん\t支援\tnoun\t3000\n\
+             しあい\t試合\tnoun\t3000\n\
+             せんご\t戦後\tnoun\t3000\n\
+             は\tは\tparticle\t1500\n\
+             たか\t高\tnoun\t3000\n\
+             はだか\t裸\tnoun\t3000\n\
+             いっかん\t一貫\tnoun\t3000\n",
+        );
         let a4 = ReadingAligner::new(&dict_r, None, "しえんじあい");
         assert_eq!(a4.align("支援試合").unwrap().unaligned_chars, 0);
+
+        // Rendaku must NEVER fire across a particle (`は` + `高` cannot align to `はだか`).
+        let a5 = ReadingAligner::new(&dict_r, None, "せんごはだかいっかん");
+        assert_eq!(a5.align("戦後裸一貫").unwrap().unaligned_chars, 0);
+        assert!(a5.align("戦後は高一貫").unwrap().unaligned_chars >= 2);
     }
 }

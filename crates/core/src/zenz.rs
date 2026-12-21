@@ -66,8 +66,8 @@ impl Default for ZenzConfig {
             port: 18089,
             n_predict: 128,
             timeout: Duration::from_secs(10),
-            max_branches: 2,
-            branch_margin: 2.2,
+            max_branches: 3,
+            branch_margin: 2.5,
         }
     }
 }
@@ -151,6 +151,8 @@ impl ZenzServer {
             .arg(port.to_string())
             .arg("-c")
             .arg("256")
+            .arg("-np")
+            .arg("1")
             .arg("-t")
             .arg(threads.to_string());
         let effective_ngl = gpu_layers.or_else(|| {
@@ -491,17 +493,20 @@ impl ZenzClient {
             return Ok(res);
         }
 
-        let (greedy_raw, steps) = self.complete_raw(&prompt, max_tokens, 3)?;
+        let (greedy_raw, steps) = self.complete_raw(&prompt, max_tokens, 4)?;
         let greedy_lp: f64 = steps.iter().map(|s| s.logprob).sum();
         let greedy_clean = sanitize_neural_output(reading, &greedy_raw);
 
         let mut results: Vec<(String, f64)> = Vec::new();
         if !greedy_clean.is_empty() {
-            results.push((greedy_clean, greedy_lp));
+            results.push((greedy_clean.clone(), greedy_lp));
         }
 
-        // Collect candidate branch points sorted by smallest logprob margin (most uncertain first).
-        let mut branches: Vec<(f64, String, f64, String, f64, usize)> = Vec::new();
+        // Collect uncertain alternatives sorted by `(alt_rank, margin)` so every distinct
+        // uncertain word in the sentence gets its top alternative explored FIRST (position
+        // diversity), while remaining branch slots still explore 2nd/3rd homophones on
+        // single-locus sentences (e.g. `三重`/`三銃`/`三十`, `白`/`シロ`/`城`).
+        let mut branches: Vec<(usize, f64, String, f64, String, f64, usize)> = Vec::new();
         let mut prefix = String::new();
         let mut prefix_lp = 0.0f64;
 
@@ -509,13 +514,16 @@ impl ZenzClient {
             if is_control_or_broken_token(&step.token) {
                 break;
             }
+            let mut alt_rank = 0usize;
             for (alt_tok, alt_lp) in &step.alts {
                 if alt_tok == &step.token || is_control_or_broken_token(alt_tok) {
                     continue;
                 }
-                let margin = step.logprob - *alt_lp;
-                if margin >= 0.0 && margin < self.config.branch_margin {
+                // Clamp tiny floating-point ties (-0.0001) to 0.0 so exact 0.0 ties are never dropped.
+                let margin = (step.logprob - *alt_lp).max(0.0);
+                if margin < self.config.branch_margin {
                     branches.push((
+                        alt_rank,
                         margin,
                         prefix.clone(),
                         prefix_lp,
@@ -523,16 +531,20 @@ impl ZenzClient {
                         *alt_lp,
                         step_idx,
                     ));
-                    break; // Top alternative per position
+                    alt_rank += 1;
                 }
             }
             prefix.push_str(&step.token);
             prefix_lp += step.logprob;
         }
 
-        branches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        branches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
-        for (_margin, pref, pref_lp, alt_tok, alt_lp, step_idx) in
+        // Track per-branch outputs so independent single-span homophone fixes in the same
+        // sentence (e.g. `最新/再審` + `開放/解放`, `追求/追究` + `優生/有性`) can be recombined
+        // with zero extra LLM calls.
+        let mut branch_outputs: Vec<(String, f64)> = Vec::new();
+        for (_rank, _margin, pref, pref_lp, alt_tok, alt_lp, step_idx) in
             branches.into_iter().take(self.config.max_branches)
         {
             let branch_prompt = format!("{prompt}{pref}{alt_tok}");
@@ -544,12 +556,33 @@ impl ZenzClient {
                 let clean = sanitize_neural_output(reading, &full_raw);
                 let total_lp = pref_lp + alt_lp + suffix_lp;
                 if !clean.is_empty() {
+                    if clean != greedy_clean {
+                        branch_outputs.push((clean.clone(), total_lp));
+                    }
                     if let Some(existing) = results.iter_mut().find(|(s, _)| *s == clean) {
                         if total_lp > existing.1 {
                             existing.1 = total_lp;
                         }
                     } else {
                         results.push((clean, total_lp));
+                    }
+                }
+            }
+        }
+
+        // Synthesize disjoint multi-edit recombinations of single-locus branches (0 extra LLM calls).
+        if !greedy_clean.is_empty() && branch_outputs.len() >= 2 {
+            for (combo, combo_lp) in
+                recombine_disjoint_branches(&greedy_clean, greedy_lp, &branch_outputs)
+            {
+                let clean = sanitize_neural_output(reading, &combo);
+                if !clean.is_empty() {
+                    if let Some(existing) = results.iter_mut().find(|(s, _)| *s == clean) {
+                        if combo_lp > existing.1 {
+                            existing.1 = combo_lp;
+                        }
+                    } else {
+                        results.push((clean, combo_lp));
                     }
                 }
             }
@@ -573,7 +606,7 @@ impl ZenzClient {
         greedy_tail: &[TokenStep],
     ) -> io::Result<(String, f64)> {
         const LOOKAHEAD: usize = 6;
-        if greedy_tail.len() > 2 * LOOKAHEAD && limit > LOOKAHEAD {
+        if greedy_tail.len() > LOOKAHEAD + 3 && limit > LOOKAHEAD {
             let (mut text, steps) = self.complete_raw(prompt, LOOKAHEAD, 1)?;
             if steps.len() == LOOKAHEAD {
                 if let Some(rest) = matching_tail(greedy_tail, &steps)
@@ -659,6 +692,80 @@ fn matching_tail<'a>(greedy: &'a [TokenStep], probe: &[TokenStep]) -> Option<&'a
         return None;
     }
     Some(&greedy[at + ANCHOR..])
+}
+
+/// Combine pairs of branches that alter strictly disjoint character spans of `base`
+/// (with at least 1 shared unchanged character separating them), estimating combined
+/// log-probability additively (`base_lp + delta_a + delta_b`) with zero extra LLM calls.
+fn recombine_disjoint_branches(
+    base: &str,
+    base_lp: f64,
+    branches: &[(String, f64)],
+) -> Vec<(String, f64)> {
+    let base_chars: Vec<char> = base.chars().collect();
+    if base_chars.len() < 4 {
+        return Vec::new();
+    }
+
+    struct LocalEdit {
+        start: usize,
+        end: usize,
+        replacement: Vec<char>,
+        delta_lp: f64,
+    }
+
+    let mut edits = Vec::new();
+    for (surf, lp) in branches {
+        let sc: Vec<char> = surf.chars().collect();
+        let mut pref = 0usize;
+        while pref < base_chars.len() && pref < sc.len() && base_chars[pref] == sc[pref] {
+            pref += 1;
+        }
+        let mut suf = 0usize;
+        while pref + suf < base_chars.len()
+            && pref + suf < sc.len()
+            && base_chars[base_chars.len() - 1 - suf] == sc[sc.len() - 1 - suf]
+        {
+            suf += 1;
+        }
+        let base_end = base_chars.len() - suf;
+        let alt_end = sc.len() - suf;
+        // Only treat localized single-word edits (<= 6 chars) as safely composable.
+        if base_end > pref
+            && base_end - pref <= 6
+            && alt_end - pref <= 6
+            && !(pref == 0 && suf == 0)
+        {
+            edits.push(LocalEdit {
+                start: pref,
+                end: base_end,
+                replacement: sc[pref..alt_end].to_vec(),
+                delta_lp: *lp - base_lp,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    for i in 0..edits.len() {
+        for j in (i + 1)..edits.len() {
+            let (first, second) = if edits[i].start <= edits[j].start {
+                (&edits[i], &edits[j])
+            } else {
+                (&edits[j], &edits[i])
+            };
+            // Require at least 1 unchanged anchor character between edits so interactions stay local.
+            if first.end + 1 <= second.start {
+                let mut combined = String::with_capacity(base.len() + 16);
+                combined.extend(&base_chars[..first.start]);
+                combined.extend(&first.replacement);
+                combined.extend(&base_chars[first.end..second.start]);
+                combined.extend(&second.replacement);
+                combined.extend(&base_chars[second.end..]);
+                out.push((combined, base_lp + first.delta_lp + second.delta_lp));
+            }
+        }
+    }
+    out
 }
 
 fn is_control_or_broken_token(tok: &str) -> bool {
@@ -1290,6 +1397,19 @@ mod tests {
         assert_eq!(lru.get("b"), None);
         assert_eq!(lru.get("a"), Some(1));
         assert_eq!(lru.get("c"), Some(3));
+    }
+
+    #[test]
+    fn recombines_disjoint_single_word_branches() {
+        let base = "最新の上開放を勝ち取った";
+        let branches = vec![
+            ("再審の上開放を勝ち取った".to_string(), -5.8),
+            ("最新の上解放を勝ち取った".to_string(), -6.1),
+        ];
+        let combos = recombine_disjoint_branches(base, -5.0, &branches);
+        assert_eq!(combos.len(), 1);
+        assert_eq!(combos[0].0, "再審の上解放を勝ち取った");
+        assert!((combos[0].1 - (-6.9)).abs() < 1e-6);
     }
 
     #[test]

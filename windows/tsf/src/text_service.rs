@@ -78,6 +78,14 @@ pub struct KotohaTextService {
 
 impl KotohaTextService {
     pub fn new() -> Self {
+        Self::with_client(DaemonClient::new())
+    }
+
+    pub fn new_with_pipe(pipe_name: impl Into<String>) -> Self {
+        Self::with_client(DaemonClient::with_pipe_name(pipe_name))
+    }
+
+    fn with_client(client: DaemonClient) -> Self {
         inc_dll_ref();
         let pid = unsafe { GetCurrentProcessId() };
         let tid = unsafe { GetCurrentThreadId() };
@@ -90,7 +98,7 @@ impl KotohaTextService {
                 composition: None,
                 focused_context: None,
                 atoms: DisplayAttrAtoms::default(),
-                client: DaemonClient::new(),
+                client,
                 session_id: format!("win-{pid}-{tid}-{seq}"),
                 mirror: LocalImeMirror {
                     direct: false,

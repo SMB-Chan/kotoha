@@ -43,15 +43,18 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let default_threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2);
         Self {
             live_conversion: true,
             shift_english_mode: true,
             emoji_candidates: true,
             punctuation: PunctuationStyle::Jp,
             space_width: SpaceWidth::Half,
-            threads: 2,
-            max_branches: 2,
-            branch_margin: 2.2,
+            threads: default_threads,
+            max_branches: 3,
+            branch_margin: 2.5,
         }
     }
 }

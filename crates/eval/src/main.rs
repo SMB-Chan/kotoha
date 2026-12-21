@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use linuxime_core::{
-    ConnectionMatrix, ContextBuffer, ContextHintReranker, Converter, Dictionary, LearningMemory,
-    NeuralReranker, NoopReranker, RomajiConverter, ZenzServer, katakana_to_hiragana,
-    sanitize_neural_output,
+    Config, ConnectionMatrix, ContextBuffer, ContextHintReranker, Converter, Dictionary,
+    LearningMemory, NeuralReranker, NoopReranker, RomajiConverter, ZenzServer,
+    katakana_to_hiragana, sanitize_neural_output,
 };
 
 struct BenchCase {
@@ -483,12 +483,17 @@ fn run_interactive(mozc_dir: &str, model_path: &str) {
     println!("Loading Mozc OSS dictionary from {mozc_dir}...");
     let (dict, conn) = load_mozc_with_conn(mozc_dir);
     println!("Starting local llama-server for {model_path}...");
+    let cfg = Config::default();
+    let eval_port: u16 = env::var("KOTOHA_EVAL_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(18189);
     let server = ZenzServer::spawn(
         ZenzServer::default_llama_bin(),
         "bin/llama",
         model_path,
-        18089,
-        2,
+        eval_port,
+        cfg.threads,
     )
     .expect("failed to start llama-server");
     let mut conv = Converter::new(dict, server.client());
@@ -590,17 +595,28 @@ fn main() {
             .get(4)
             .map(String::as_str)
             .unwrap_or("models/zenz-v3.2-small-patched.gguf");
-        let branches: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(2);
-        let margin: f64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(2.2);
+        let cfg = Config::default();
+        let branches: usize = args
+            .get(5)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg.max_branches);
+        let margin: f64 = args
+            .get(6)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(cfg.branch_margin);
 
         let cases = load_ajimee_json(ajimee_path);
         let (dict, conn) = load_mozc_with_conn(mozc_dir);
+        let eval_port: u16 = env::var("KOTOHA_EVAL_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(18189);
         let server = ZenzServer::spawn(
             ZenzServer::default_llama_bin(),
             "bin/llama",
             model_path,
-            18089,
-            2,
+            eval_port,
+            cfg.threads,
         )
         .expect("failed to start llama-server");
         let client = server.client().with_branching(branches, margin);
@@ -716,13 +732,18 @@ fn main() {
             true,
         );
 
+        let cfg = Config::default();
         println!("Starting local llama-server for {model_path}...");
+        let eval_port: u16 = env::var("KOTOHA_EVAL_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(18189);
         let server = ZenzServer::spawn(
             ZenzServer::default_llama_bin(),
             "bin/llama",
             model_path,
-            18089,
-            2,
+            eval_port,
+            cfg.threads,
         )
         .expect("failed to start llama-server");
         let greedy_client = server.client().with_branching(0, 0.0);
@@ -737,13 +758,18 @@ fn main() {
             true,
         );
 
-        let branched_client = server.client().with_branching(2, 2.2);
+        let branched_client = server
+            .client()
+            .with_branching(cfg.max_branches, cfg.branch_margin);
         let mut hybrid_branched = Converter::new(dict, branched_client);
         if let Some(m) = conn {
             hybrid_branched = hybrid_branched.with_connection_matrix(m);
         }
         eval_converter(
-            "Hybrid (KV-Cached Neural N-Best, branches=2, margin=2.2)",
+            &format!(
+                "Hybrid (KV-Cached Neural N-Best, branches={}, margin={:.1})",
+                cfg.max_branches, cfg.branch_margin
+            ),
             &hybrid_branched,
             &cases,
             true,

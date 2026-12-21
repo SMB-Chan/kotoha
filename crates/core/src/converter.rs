@@ -367,6 +367,7 @@ impl<R: NeuralReranker> Converter<R> {
             .fold(f64::NEG_INFINITY, f64::max);
 
         let aligner = ReadingAligner::new(&self.dict, self.conn.as_deref(), reading);
+        let left_sources = self.trailing_left_context_sources(left_context);
         let right_targets = self.leading_right_context_targets(right_context);
 
         // Give clean Mozc Viterbi candidates a rescue score band (`base_anchor + 6500 + delta`)
@@ -377,56 +378,96 @@ impl<R: NeuralReranker> Converter<R> {
             cand.score = base_anchor.saturating_add(6_500).saturating_add(rel);
         }
 
-        let mut raw_scored: Vec<(String, i32, Option<i32>)> =
+        let mut raw_scored: Vec<(String, i32, Option<i32>, Option<i32>)> =
             Vec::with_capacity(neural_cands.len());
+        let mut best_lc_trans = i32::MAX;
         let mut best_rc_trans = i32::MAX;
 
         for (surface, lp) in neural_cands {
             let neural_nll = ((best_lp - lp).max(0.0) * 1000.0).round() as i32;
-            let (phonetic_pen, mozc_tiebreak, rc_trans) = if let Some(al) = aligner.align(&surface)
-            {
-                let p_pen = (al.unaligned_chars as i32) * 2_600
-                    + (al.dropped_reading_chars as i32) * 1_200
-                    + (al.extra_surface_chars as i32) * 800;
-                let m_delta = (al.lattice_cost - best_mozc_cost).max(0);
-                let m_tie = (m_delta / 12).min(1_200);
-                let rc =
-                    self.best_right_boundary_cost(al.last_pos, al.last_right_id, &right_targets);
-                if let Some(rc_val) = rc {
-                    best_rc_trans = best_rc_trans.min(rc_val);
-                }
-                (p_pen, m_tie, rc)
-            } else {
-                (0, 0, None)
-            };
+            let (phonetic_pen, mozc_tiebreak, lc_trans, rc_trans) =
+                if let Some(al) = aligner.align(&surface) {
+                    let p_pen = (al.unaligned_chars as i32) * 2_600
+                        + (al.dropped_reading_chars as i32) * 1_200
+                        + (al.extra_surface_chars as i32) * 800;
+                    let m_delta = (al.lattice_cost - best_mozc_cost).max(0);
+                    let m_tie = (m_delta / 12).min(1_200);
+                    let lc = self.best_left_boundary_cost(
+                        &left_sources,
+                        al.first_pos,
+                        al.first_left_id,
+                    );
+                    if let Some(lc_val) = lc {
+                        best_lc_trans = best_lc_trans.min(lc_val);
+                    }
+                    let rc =
+                        self.best_right_boundary_cost(al.last_pos, al.last_right_id, &right_targets);
+                    if let Some(rc_val) = rc {
+                        best_rc_trans = best_rc_trans.min(rc_val);
+                    }
+                    (p_pen, m_tie, lc, rc)
+                } else {
+                    (0, 0, None, None)
+                };
             let fused = base_anchor
                 .saturating_add(neural_nll)
                 .saturating_add(phonetic_pen)
                 .saturating_add(mozc_tiebreak);
-            raw_scored.push((surface, fused, rc_trans));
+            raw_scored.push((surface, fused, lc_trans, rc_trans));
         }
 
         let mut scored_neural: Vec<(String, i32)> = raw_scored
             .into_iter()
-            .map(|(surface, fused, rc_trans)| {
+            .map(|(surface, fused, lc_trans, rc_trans)| {
+                let lc_pen = match lc_trans {
+                    Some(lc) if best_lc_trans < i32::MAX => {
+                        ((lc - best_lc_trans).max(0) / 8).min(700)
+                    }
+                    _ => 0,
+                };
                 let rc_pen = match rc_trans {
                     Some(rc) if best_rc_trans < i32::MAX => {
                         ((rc - best_rc_trans).max(0) / 6).min(900)
                     }
                     _ => 0,
                 };
-                (surface, fused.saturating_add(rc_pen))
+                (
+                    surface,
+                    fused.saturating_add(lc_pen).saturating_add(rc_pen),
+                )
             })
             .collect();
 
-        // Prefer consistent terminology only when the best hypothesis already
-        // contains the same compound and a close alternative repeats it.
+        // Prefer consistent terminology:
+        // 1. Within-sentence: when the best hypothesis already contains a 2-kanji compound and a
+        //    close alternative repeats it (e.g. `拡散板...拡散して` vs `各3番...拡散して`).
+        // 2. Across context: when a close alternative reuses a 2-kanji compound from nearby
+        //    left/right context.
         if let Some((best, _)) = scored_neural.iter().min_by_key(|(_, score)| *score) {
             let terms: HashSet<_> = kanji_pairs(best).collect();
+            let ctx_terms: HashSet<_> = kanji_pairs(left_context)
+                .chain(kanji_pairs(right_context))
+                .collect();
+            let count_ctx_matches = |s: &str| -> usize {
+                let mut matched = HashSet::new();
+                for pair in kanji_pairs(s) {
+                    if ctx_terms.contains(&pair) {
+                        matched.insert(pair);
+                    }
+                }
+                matched.len()
+            };
+            let best_ctx_matches = if ctx_terms.is_empty() {
+                0
+            } else {
+                count_ctx_matches(best)
+            };
             for (surface, score) in &mut scored_neural {
                 let mut seen = HashSet::new();
                 if kanji_pairs(surface).any(|pair| terms.contains(&pair) && !seen.insert(pair)) {
                     *score = score.saturating_sub(2_000);
+                } else if !ctx_terms.is_empty() && count_ctx_matches(surface) > best_ctx_matches {
+                    *score = score.saturating_sub(600);
                 }
             }
         }
@@ -447,6 +488,46 @@ impl<R: NeuralReranker> Converter<R> {
         for (surface, score) in scored_neural {
             upsert_candidate(candidates, surface, score);
         }
+    }
+
+    /// Look up Mozc `(right_id, Pos)` sources for the trailing morpheme of `left_context` in O(1)
+    /// (covers trailing kana particles/auxiliaries/punctuation like `を`, `が`, `に`, `の`, `で`, `、`).
+    fn trailing_left_context_sources(&self, left_context: &str) -> Vec<(u16, Pos)> {
+        let trimmed = left_context.trim_end();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let char_starts: Vec<usize> = trimmed.char_indices().map(|(i, _)| i).collect();
+        let max_back = char_starts.len().min(4);
+        for back in 1..=max_back {
+            let slice = &trimmed[char_starts[char_starts.len() - back]..];
+            self.dict
+                .common_prefix_visit_full(slice, 8, |w_read, w_surf, pos, _lid, rid, _cost| {
+                    if w_read == slice
+                        && w_surf == w_read
+                        && !out.iter().any(|&(r, p)| r == rid && p == pos)
+                    {
+                        out.push((rid, pos));
+                    }
+                });
+        }
+        out
+    }
+
+    fn best_left_boundary_cost(
+        &self,
+        left_sources: &[(u16, Pos)],
+        first_pos: Pos,
+        first_lid: u16,
+    ) -> Option<i32> {
+        if left_sources.is_empty() || first_pos == Pos::Bos {
+            return None;
+        }
+        left_sources
+            .iter()
+            .map(|&(rid, pos)| self.trans_cost(pos, rid, first_pos, first_lid))
+            .min()
     }
 
     /// Look up Mozc `(left_id, Pos)` targets for the leading morpheme of `right_context` in O(1)
@@ -775,6 +856,37 @@ fn is_passthrough_punct_or_ascii(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_compound_coherence_and_left_boundary_break_ties() {
+        struct TieReranker;
+        impl NeuralReranker for TieReranker {
+            fn rerank(&self, _: &str, _: &str, _: &str, _: &LearningMemory, _: &mut [Candidate]) {}
+            fn generate_neural_candidates(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &LearningMemory,
+            ) -> Option<Vec<(String, f64)>> {
+                Some(vec![
+                    ("拡散盤にて".to_string(), -1.0),
+                    ("拡散板にて".to_string(), -1.2),
+                ])
+            }
+        }
+
+        let dict = Dictionary::from_tsv_str(
+            "かくさんばん\t拡散盤\tnoun\t3000\n\
+             かくさんばん\t拡散板\tnoun\t3000\n\
+             にて\tにて\tparticle\t1500\n",
+        );
+        let conv = Converter::new(dict, TieReranker);
+        let mem = LearningMemory::default();
+        // Left context already contains the compound `拡散板`, gently preferring consistency.
+        let cands = conv.convert("かくさんばんにて", "この拡散板を使って", "", &mem, 4);
+        assert_eq!(cands[0].surface, "拡散板にて");
+    }
 
     #[test]
     fn context_hint_reranker_disambiguates_hashi() {

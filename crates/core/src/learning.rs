@@ -189,9 +189,13 @@ impl LearningMemory {
     }
 
     /// Transfer word-level corrections (`nagamochi-v1`-inspired) to longer brand-new sentences:
-    /// if the user previously corrected `(reading="せんこう", rejected="先行", accepted="専攻")`
-    /// and a longer `reading` contains `"せんこう"` while `surface` contains `"先行"`,
-    /// return the adapted surface with `"先行"` replaced by `"専攻"`.
+    /// 1. Direct word correction: `(reading="せんこう", rejected="先行", accepted="専攻")` applies
+    ///    whenever `reading` contains `"せんこう"` and `surface` contains `"先行"`.
+    /// 2. Sentence correction sub-span transfer: `(rejected="今日は箸を渡る", accepted="今日は橋を渡る")`
+    ///    extracts the minimal differing span (including an adjacent grammatical anchor for single-char
+    ///    diffs, e.g. `"箸を" -> "橋を"`), requires reading bigram overlap, and transfers it only at
+    ///    safe kanji boundaries (so `"日本" -> "二本"` never corrupts `"日本語"`, and `"箸を" -> "橋を"`
+    ///    never corrupts `"お箸で食べる"` or `"菜箸を"`).
     pub fn apply_word_corrections(&self, reading: &str, surface: &str) -> Option<String> {
         let mut adapted = surface.to_string();
         let mut changed = false;
@@ -202,6 +206,20 @@ impl LearningMemory {
             if reading.contains(&ev.reading) && adapted.contains(&ev.rejected) {
                 adapted = adapted.replace(&ev.rejected, &ev.accepted);
                 changed = true;
+            } else if shares_reading_bigram(&ev.reading, reading) {
+                if let Some((rej_diff, acc_diff)) =
+                    extract_minimal_diff(&ev.rejected, &ev.accepted)
+                {
+                    let has_kanji = rej_diff.chars().any(is_cjk_kanji);
+                    if has_kanji {
+                        if let Some(next) =
+                            replace_at_kanji_boundary(&adapted, &rej_diff, &acc_diff)
+                        {
+                            adapted = next;
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
         changed.then_some(adapted)
@@ -298,6 +316,105 @@ impl LearningMemory {
     }
 }
 
+#[inline]
+fn is_cjk_kanji(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+}
+
+/// Check whether two hiragana readings share at least one 2-character substring so a kanji
+/// corrected under one reading (e.g. `行く` = `いく`) cannot transfer to an unrelated reading
+/// (`行う` = `おこなう`).
+fn shares_reading_bigram(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    if ac.len() < 2 {
+        return false;
+    }
+    let mut buf = String::with_capacity(8);
+    for w in ac.windows(2) {
+        buf.clear();
+        buf.push(w[0]);
+        buf.push(w[1]);
+        if b.contains(&buf) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Replace `needle` with `replacement` only where kanji edges of `needle` are not glued to
+/// adjacent kanji (prevents `"日本" -> "二本"` from rewriting `"日本語"` into `"二本語"`, and
+/// `"箸を" -> "橋を"` from rewriting `"菜箸を"` into `"菜橋を"`).
+fn replace_at_kanji_boundary(text: &str, needle: &str, replacement: &str) -> Option<String> {
+    let needle_starts_kanji = needle.chars().next().is_some_and(is_cjk_kanji);
+    let needle_ends_kanji = needle.chars().next_back().is_some_and(is_cjk_kanji);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut replaced = false;
+    while let Some(rel) = text[cursor..].find(needle) {
+        let start = cursor + rel;
+        let end = start + needle.len();
+        let left_glued =
+            needle_starts_kanji && text[..start].chars().next_back().is_some_and(is_cjk_kanji);
+        let right_glued =
+            needle_ends_kanji && text[end..].chars().next().is_some_and(is_cjk_kanji);
+        if !left_glued && !right_glued {
+            out.push_str(&text[cursor..start]);
+            out.push_str(replacement);
+            replaced = true;
+            cursor = end;
+        } else {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn extract_minimal_diff(rejected: &str, accepted: &str) -> Option<(String, String)> {
+    let rc: Vec<char> = rejected.chars().collect();
+    let ac: Vec<char> = accepted.chars().collect();
+    let mut pref = 0usize;
+    while pref < rc.len() && pref < ac.len() && rc[pref] == ac[pref] {
+        pref += 1;
+    }
+    let mut suf = 0usize;
+    while pref + suf < rc.len()
+        && pref + suf < ac.len()
+        && rc[rc.len() - 1 - suf] == ac[ac.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    if pref == 0 && suf == 0 {
+        return None;
+    }
+    let mut r_start = pref;
+    let mut r_end = rc.len() - suf;
+    let mut a_start = pref;
+    let mut a_end = ac.len() - suf;
+    if r_end <= r_start || a_end <= a_start || r_end - r_start > 8 || a_end - a_start > 8 {
+        return None;
+    }
+    // Single-character diffs (e.g. `箸` -> `橋`) are heavily context-dependent; anchor them with
+    // one immediate shared neighbor (e.g. `箸を` -> `橋を`) to prevent false-positive rewrites.
+    if r_end - r_start == 1 || a_end - a_start == 1 {
+        if suf > 0 {
+            r_end += 1;
+            a_end += 1;
+        } else if pref > 0 {
+            r_start -= 1;
+            a_start -= 1;
+        }
+    }
+    Some((
+        rc[r_start..r_end].iter().collect(),
+        ac[a_start..a_end].iter().collect(),
+    ))
+}
+
 fn escape_field(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\t', "\\t")
@@ -355,6 +472,47 @@ mod tests {
         assert_eq!(loaded.recent_corrections(1).len(), 1);
         assert_eq!(loaded.recent_corrections(1)[0].accepted, "箸を使う");
         assert!(loaded.cost_adjustment("にほんご", "日本語") < 0);
+    }
+
+    #[test]
+    fn transfers_sentence_correction_subspan_to_new_sentence() {
+        let mut mem = LearningMemory::default();
+        mem.record_correction("きょうははしをわたる", "今日は箸を渡る", "今日は橋を渡る");
+        assert_eq!(mem.correction_count(), 1);
+        let fixed = mem.apply_word_corrections("きのうはしをわたった", "昨日は箸を渡った");
+        assert_eq!(fixed.as_deref(), Some("昨日は橋を渡った"));
+        // Single-kanji correction must not leak into unrelated constructions or kanji compounds.
+        assert_eq!(
+            mem.apply_word_corrections("おはしでたべる", "お箸で食べる"),
+            None
+        );
+        assert_eq!(
+            mem.apply_word_corrections("さいばしをつかう", "菜箸を使う"),
+            None
+        );
+
+        // Multi-kanji sub-span transfers cleanly across sentences with overlapping readings.
+        let mut mem_word = LearningMemory::default();
+        mem_word.record_correction("かれはせんこうをかえた", "彼は先行を変えた", "彼は専攻を変えた");
+        assert_eq!(
+            mem_word
+                .apply_word_corrections("せんこうをえらぶ", "先行を選ぶ")
+                .as_deref(),
+            Some("専攻を選ぶ")
+        );
+
+        // Must not corrupt longer kanji compounds (`日本` -> `二本` must not alter `日本語`).
+        let mut mem2 = LearningMemory::default();
+        mem2.record_correction("にほんかう", "日本買う", "二本買う");
+        assert_eq!(
+            mem2.apply_word_corrections("にほんごをべんきょう", "日本語を勉強"),
+            None
+        );
+
+        // Must not cross unrelated readings (`行く` = `いく` must not rewrite `行う` = `おこなう`).
+        let mut mem3 = LearningMemory::default();
+        mem3.record_correction("きょうはいく", "今日は行く", "今日は逝く");
+        assert_eq!(mem3.apply_word_corrections("おこなう", "行う"), None);
     }
 
     #[test]

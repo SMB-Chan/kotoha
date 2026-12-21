@@ -65,8 +65,9 @@ fn read_context_text(ctx: &ITfContext, tid: u32) -> String {
     out.borrow().clone()
 }
 
-fn spawn_mock_daemon_pipe(pipe_name: String) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+fn spawn_mock_daemon_pipe(pipe_name: String) -> (thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
         let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
         let h = unsafe {
             CreateNamedPipeW(
@@ -81,6 +82,7 @@ fn spawn_mock_daemon_pipe(pipe_name: String) -> thread::JoinHandle<()> {
             )
         };
         assert!(h != INVALID_HANDLE_VALUE && !h.is_invalid());
+        let _ = ready_tx.send(());
         let _ = unsafe { ConnectNamedPipe(h, None) };
 
         let mut buf = Vec::<u8>::new();
@@ -95,19 +97,20 @@ fn spawn_mock_daemon_pipe(pipe_name: String) -> thread::JoinHandle<()> {
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
-                let reply = if line.contains("\"op\":\"status\"") {
+                let lower = line.to_ascii_lowercase();
+                let reply = if lower.contains("\"op\":\"status\"") {
                     "{\"ok\":true,\"direct\":false,\"live\":true}\n"
-                } else if line.contains("\"op\":\"surrounding\"") {
+                } else if lower.contains("\"op\":\"surrounding\"") {
                     "{\"ok\":true}\n"
-                } else if line.contains("\"op\":\"reset\"") {
+                } else if lower.contains("\"op\":\"reset\"") {
                     "{\"ok\":true,\"consumed\":false,\"direct\":false,\"live\":true,\"preedit\":\"\",\"cursor\":0,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[],\"selected\":0}\n"
-                } else if line.contains("\"char\":\"k\"") {
+                } else if lower.contains("\"char\":\"k\"") {
                     "{\"ok\":true,\"consumed\":true,\"direct\":false,\"live\":true,\"preedit\":\"k\",\"cursor\":1,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[],\"selected\":0}\n"
-                } else if line.contains("\"char\":\"a\"") {
+                } else if lower.contains("\"char\":\"a\"") {
                     "{\"ok\":true,\"consumed\":true,\"direct\":false,\"live\":true,\"preedit\":\"か\",\"cursor\":1,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[],\"selected\":0}\n"
-                } else if line.contains("\"key\":\"Space\"") {
+                } else if lower.contains("\"key\":\"space\"") {
                     "{\"ok\":true,\"consumed\":true,\"direct\":false,\"live\":true,\"preedit\":\"蚊\",\"cursor\":1,\"focus_start\":0,\"focus_end\":1,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[\"蚊\",\"可\",\"化\"],\"selected\":0}\n"
-                } else if line.contains("\"key\":\"Enter\"") {
+                } else if lower.contains("\"key\":\"enter\"") {
                     "{\"ok\":true,\"consumed\":true,\"direct\":false,\"live\":true,\"preedit\":\"\",\"cursor\":0,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":\"蚊\",\"candidates\":[],\"selected\":0}\n"
                 } else {
                     "{\"ok\":true,\"consumed\":false,\"direct\":false,\"live\":true,\"preedit\":\"\",\"cursor\":0,\"focus_start\":0,\"focus_end\":0,\"delete_offset\":0,\"delete_chars\":0,\"commit\":null,\"candidates\":[],\"selected\":0}\n"
@@ -120,18 +123,17 @@ fn spawn_mock_daemon_pipe(pipe_name: String) -> thread::JoinHandle<()> {
             let _ = DisconnectNamedPipe(h);
             let _ = CloseHandle(h);
         }
-    })
+    });
+    (handle, ready_rx)
 }
 
 #[test]
 fn real_msctf_context_receives_japanese_composition_and_commit() {
     let pipe_name = format!(r"\\.\pipe\kotoha-tsf-e2e-{}", std::process::id());
-    let server = spawn_mock_daemon_pipe(pipe_name.clone());
-    // Wait briefly for CreateNamedPipeW to listen.
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    let (server, ready_rx) = spawn_mock_daemon_pipe(pipe_name.clone());
+    ready_rx.recv().expect("mock pipe ready");
 
     unsafe {
-        std::env::set_var("KOTOHA_PIPE", &pipe_name);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let tm: ITfThreadMgr =
@@ -146,7 +148,7 @@ fn real_msctf_context_receives_japanese_composition_and_commit() {
         doc.Push(&ctx).expect("Push context");
         tm.SetFocus(&doc).expect("SetFocus");
 
-        let tip: ITfTextInputProcessorEx = KotohaTextService::new().into();
+        let tip: ITfTextInputProcessorEx = KotohaTextService::new_with_pipe(&pipe_name).into();
         let key_sink: ITfKeyEventSink = tip.cast().expect("QI ITfKeyEventSink");
         tip.ActivateEx(&tm, tid, 0).expect("ActivateEx");
 
@@ -198,7 +200,6 @@ fn real_msctf_context_receives_japanese_composition_and_commit() {
         let _ = doc.Pop(0);
         let _ = tm.Deactivate();
         CoUninitialize();
-        std::env::remove_var("KOTOHA_PIPE");
     }
 
     let _ = server.join();
