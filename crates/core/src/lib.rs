@@ -25,7 +25,7 @@ pub use align::{AlignmentScore, ReadingAligner};
 pub use config::{Config, PunctuationStyle, SpaceWidth};
 pub use context::ContextBuffer;
 pub use converter::{
-    Candidate, ContextHintReranker, Converter, NeuralReranker, NoopReranker, Segment,
+    Candidate, ContextHintReranker, Converter, NeuralReranker, NoopReranker, ScoreQuery, Segment,
 };
 pub use dict::{ConnectionMatrix, DictEntry, Dictionary, EntryRef, Pos};
 pub use kana::{

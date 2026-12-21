@@ -140,6 +140,7 @@ fn process_request_line(
         _ => None,
     };
     let started = Instant::now();
+    let full_conversion = op != "key" && conversion.is_some();
     if let Some((reading, left)) = conversion.filter(|(r, _)| {
         !r.is_empty()
             && !state
@@ -178,9 +179,18 @@ fn process_request_line(
         }
         state.ime.converter.reranker.prepared = Some(prepared);
     }
-    // Share one budget across all supplementary lookups (including split user words).
+    // Share one budget across all supplementary lookups (including split user words). A full
+    // conversion also re-scores its closest candidates exactly (~150-250 ms on CPU); past the
+    // deadline the converter keeps its fused ranking.
+    let supplementary_ms = if op == "key" {
+        45
+    } else if full_conversion {
+        450
+    } else {
+        150
+    };
     guard.ime.converter.reranker.deadline =
-        Instant::now() + Duration::from_millis(if op == "key" { 45 } else { 150 });
+        Instant::now() + Duration::from_millis(supplementary_ms);
     let output = dispatch(trimmed, &op, &mut guard, shutdown_flag, started);
     guard.ime.converter.reranker.prepared = None;
     output

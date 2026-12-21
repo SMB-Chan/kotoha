@@ -24,7 +24,23 @@
   - `crates/core/src/collocation.rs`: 助詞・目的語・数量表現と前後の文脈を使った同音異義語の順位調整
   - `crates/core/src/zenz.rs`: Zero-dep HTTP Keep-Alive クライアント + KVキャッシュ不確実性分岐 N-Best + 有界 LRU キャッシュ (`< 0.05ms`)
   - `crates/core/src/state.rs`: `Empty → Composing → EnglishWord → Conversion` 状態機械と文節編集・再変換・確定後訂正検出
-- **評価ハーネス (`crates/eval`)**: `AJIMEE-Bench` 互換の JSON/TSV 形式で Acc@1 / Recall@5 / CER / レイテンシ（p50/p95）・誤り分析を比較計測。
+- **評価ハーネス (`crates/eval`)**: `AJIMEE-Bench` 互換の JSON/TSV 形式で Acc@1 / Recall@5 / CER / レイテンシ（p50/p95）・誤り分析を比較計測。主指標は独自の [JIME-Bench](data/jime-bench/README.md)（`--jime`）。
+
+## JIME-Bench（主指標）
+
+AJIMEE-Bench が頭打ちになったため、726問・13カテゴリ（文脈ミニマルペア、文中挿入、数詞、熟語、話し言葉、長文など）に、ライブ変換と学習の評価を加えた [JIME-Bench v1](data/jime-bench/README.md) を主指標にしています。調整は dev 分割だけで行い、封印した test 分割で報告します。
+
+| 指標（test 401問） | 改良前 | 改良後 |
+| --- | ---: | ---: |
+| JIME スコア（13カテゴリのマクロ平均） | 95.4% | 96.6% |
+| Acc@1 | 96.0% | 96.8% |
+| 文脈ミニマルペア（27組） | 23組 | 25組 |
+| 学習: 無関係な入力の保持（全20シナリオ） | 87.5% | 100% |
+| 遅延 p50 / p95 | 82 / 323 ms | 91 / 280 ms |
+
+```bash
+cargo run --release -p linuxime-eval -- --jime --split test --out run.jsonl
+```
 
 ## 実測ベンチマーク（AJIMEE-Bench JWTD v2/v1 200問・CPUのみ）
 
@@ -47,7 +63,7 @@
 
 デーモンはセッションごとに未確定文字列、変換候補、直前の確定内容、訂正中の状態、前後の文脈を保持します。非アクティブなセッションは最大64件で、最後に使った時刻が古いものから破棄します。フロントエンドから `reset` を受け取ると、そのセッションの編集中の内容と再変換用の履歴を消去します。保存済みの学習データは共有します。
 
-通常の末尾入力と Space・Tab 変換では、推論中に他のセッションの入力を処理できます。モデルの応答を待つ時間はライブ変換で45ms、Space・Tab と `convert_preview` で1,500msです。時間切れやキューの満杯時は辞書変換を使います。辞書検索や文節ごとの追加処理は別途時間がかかります。
+通常の末尾入力と Space・Tab 変換では、推論中に他のセッションの入力を処理できます。モデルの応答を待つ時間はライブ変換で45ms、Space・Tab と `convert_preview` で1,500msです。時間切れやキューの満杯時は辞書変換を使います。その後の追加処理（ユーザー辞書の文中語、上位候補の厳密な再採点）は、Space・Tab と `convert_preview` で合わせて450ms、それ以外で150msまでです。時間切れのときは再採点を省いた順位を使います。
 
 ### 同音異義語と長文処理の比較
 

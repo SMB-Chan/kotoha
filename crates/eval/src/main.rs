@@ -1,3 +1,5 @@
+mod jime;
+
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -568,6 +570,13 @@ fn run_interactive(mozc_dir: &str, model_path: &str) {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+
+    match args.get(1).map(String::as_str) {
+        Some("--jime") => return jime::run(&args[2..]),
+        Some("--jime-compare") => return jime::compare(&args[2..]),
+        Some("--jime-validate") => return jime::validate(&args[2..]),
+        _ => {}
+    }
 
     if args.get(1).map(String::as_str) == Some("--interactive") {
         let mozc_dir = args

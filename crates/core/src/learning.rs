@@ -197,7 +197,22 @@ impl LearningMemory {
     ///    safe kanji boundaries (so `"日本" -> "二本"` never corrupts `"日本語"`, and `"箸を" -> "橋を"`
     ///    never corrupts `"お箸で食べる"` or `"菜箸を"`).
     pub fn apply_word_corrections(&self, reading: &str, surface: &str) -> Option<String> {
+        self.apply_word_corrections_with_probe(reading, surface)
+            .map(|(adapted, _)| adapted)
+    }
+
+    /// Like [`Self::apply_word_corrections`], but also returns a probe: the adapted surface
+    /// with every learned word the language model cannot judge (Latin letters, digits) written
+    /// as its reading in katakana. A caller can score the probe in context to check that the
+    /// rewrite still reads as a sentence (`そのことは知っている` must not become
+    /// `そのKotoha知っている` because `ことは` was learned as `Kotoha`).
+    pub fn apply_word_corrections_with_probe(
+        &self,
+        reading: &str,
+        surface: &str,
+    ) -> Option<(String, String)> {
         let mut adapted = surface.to_string();
+        let mut probe = surface.to_string();
         let mut changed = false;
         for ev in self.corrections.iter().rev().take(24) {
             if ev.reading.chars().count() < 2 || ev.rejected.is_empty() || ev.accepted.is_empty() {
@@ -205,10 +220,10 @@ impl LearningMemory {
             }
             if reading.contains(&ev.reading) && adapted.contains(&ev.rejected) {
                 adapted = adapted.replace(&ev.rejected, &ev.accepted);
+                probe = probe.replace(&ev.rejected, &stand_in(&ev.reading, &ev.accepted));
                 changed = true;
             } else if shares_reading_bigram(&ev.reading, reading) {
-                if let Some((rej_diff, acc_diff)) =
-                    extract_minimal_diff(&ev.rejected, &ev.accepted)
+                if let Some((rej_diff, acc_diff)) = extract_minimal_diff(&ev.rejected, &ev.accepted)
                 {
                     let has_kanji = rej_diff.chars().any(is_cjk_kanji);
                     if has_kanji {
@@ -216,13 +231,15 @@ impl LearningMemory {
                             replace_at_kanji_boundary(&adapted, &rej_diff, &acc_diff)
                         {
                             adapted = next;
+                            probe = replace_at_kanji_boundary(&probe, &rej_diff, &acc_diff)
+                                .unwrap_or_else(|| adapted.clone());
                             changed = true;
                         }
                     }
                 }
             }
         }
-        changed.then_some(adapted)
+        changed.then_some((adapted, probe))
     }
 
     /// Persist commit statistics and explicit correction history to a TSV file.
@@ -317,6 +334,19 @@ impl LearningMemory {
 }
 
 #[inline]
+/// How a learned word appears in a probe for the language model: as written when it is in
+/// Japanese script, otherwise as its reading in katakana (`Kotoha` -> `コトハ`).
+pub fn stand_in(reading: &str, accepted: &str) -> String {
+    if accepted
+        .chars()
+        .any(|c| c.is_ascii_alphanumeric() || ('Ａ'..='ｚ').contains(&c))
+    {
+        crate::kana::hiragana_to_katakana(reading)
+    } else {
+        accepted.to_string()
+    }
+}
+
 fn is_cjk_kanji(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
 }
@@ -355,8 +385,7 @@ fn replace_at_kanji_boundary(text: &str, needle: &str, replacement: &str) -> Opt
         let end = start + needle.len();
         let left_glued =
             needle_starts_kanji && text[..start].chars().next_back().is_some_and(is_cjk_kanji);
-        let right_glued =
-            needle_ends_kanji && text[end..].chars().next().is_some_and(is_cjk_kanji);
+        let right_glued = needle_ends_kanji && text[end..].chars().next().is_some_and(is_cjk_kanji);
         if !left_glued && !right_glued {
             out.push_str(&text[cursor..start]);
             out.push_str(replacement);
@@ -493,7 +522,11 @@ mod tests {
 
         // Multi-kanji sub-span transfers cleanly across sentences with overlapping readings.
         let mut mem_word = LearningMemory::default();
-        mem_word.record_correction("かれはせんこうをかえた", "彼は先行を変えた", "彼は専攻を変えた");
+        mem_word.record_correction(
+            "かれはせんこうをかえた",
+            "彼は先行を変えた",
+            "彼は専攻を変えた",
+        );
         assert_eq!(
             mem_word
                 .apply_word_corrections("せんこうをえらぶ", "先行を選ぶ")
@@ -523,5 +556,26 @@ mod tests {
             mem.apply_word_corrections("れきしをせんこうしておらず", "歴史を先行しておらず");
         assert_eq!(fixed.as_deref(), Some("歴史を専攻しておらず"));
         assert_eq!(mem.apply_word_corrections("はしをわたる", "橋を渡る"), None);
+    }
+
+    #[test]
+    fn probe_writes_unjudgeable_words_as_katakana() {
+        assert_eq!(stand_in("ことは", "Kotoha"), "コトハ");
+        assert_eq!(stand_in("わたなべ", "渡部"), "渡部");
+        let mut mem = LearningMemory::default();
+        mem.record_correction("ことは", "ことは", "Kotoha");
+        assert_eq!(
+            mem.apply_word_corrections_with_probe("そのことはしっている", "そのことは知っている"),
+            Some((
+                "そのKotoha知っている".to_string(),
+                "そのコトハ知っている".to_string()
+            ))
+        );
+        mem.record_correction("くもがいる", "雲がいる", "蜘蛛がいる");
+        let (adapted, probe) = mem
+            .apply_word_corrections_with_probe("くもがでてきた", "雲が出てきた")
+            .unwrap();
+        assert_eq!(adapted, "蜘蛛が出てきた");
+        assert_eq!(probe, adapted);
     }
 }

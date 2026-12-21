@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::context::next_char_boundary;
-use crate::converter::{Candidate, NeuralReranker};
+use crate::converter::{Candidate, NeuralReranker, ScoreQuery};
 use crate::kana::normalize_for_zenz;
 use crate::learning::LearningMemory;
 
@@ -44,6 +44,13 @@ pub fn build_zenz_prompt(reading: &str, left_context: &str) -> String {
     };
     format!("{TOKEN_CONTEXT}{ctx}{TOKEN_INPUT_START}{katakana}{TOKEN_OUTPUT_START}")
 }
+
+/// Context tokens per server slot (`zenz-v3` is trained with `n_ctx = 256`).
+pub const SLOT_CONTEXT: usize = 256;
+
+/// Server slots. Generation uses one at a time; forced scoring of several candidates runs
+/// in parallel and is batched by the server.
+pub const SERVER_SLOTS: usize = 4;
 
 /// Configuration for a local `llama-server` instance serving a `zenz` GGUF model.
 #[derive(Debug, Clone)]
@@ -150,9 +157,9 @@ impl ZenzServer {
             .arg("--port")
             .arg(port.to_string())
             .arg("-c")
-            .arg("256")
+            .arg((SLOT_CONTEXT * SERVER_SLOTS).to_string())
             .arg("-np")
-            .arg("1")
+            .arg(SERVER_SLOTS.to_string())
             .arg("-t")
             .arg(threads.to_string());
         let effective_ngl = gpu_layers.or_else(|| {
@@ -410,6 +417,10 @@ pub struct ZenzClient {
     draft_cache: Arc<Mutex<SmallLru<String>>>,
     /// Bounded LRU cache of neural N-best lists keyed by exact prompt.
     nbest_cache: Arc<Mutex<SmallLru<Vec<(String, f64)>>>>,
+    /// Bounded LRU cache of forced sequence log-likelihoods keyed by prompt + output.
+    score_cache: Arc<Mutex<SmallLru<f64>>>,
+    /// Idle keep-alive connections for parallel scoring workers.
+    spare: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +437,8 @@ impl ZenzClient {
             pool: Arc::new(Mutex::new(None)),
             draft_cache: Arc::new(Mutex::new(SmallLru::new(256))),
             nbest_cache: Arc::new(Mutex::new(SmallLru::new(128))),
+            score_cache: Arc::new(Mutex::new(SmallLru::new(512))),
+            spare: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -595,6 +608,125 @@ impl ZenzClient {
             .unwrap_or_else(|e| e.into_inner())
             .insert(prompt, results.clone());
         Ok(results)
+    }
+
+    /// Exact log-likelihood of `output` as the conversion of `reading` after `left_context`.
+    ///
+    /// Uses grammar-forced decoding (`root ::= "<output>"`): llama-server reports the model's
+    /// raw (pre-grammar) log-probability of every forced token, including the final
+    /// end-of-sequence token, so the sum is the sequence score the model would assign.
+    /// The prompt prefix stays in the slot's KV cache, so scoring several outputs for one
+    /// prompt only decodes the output tokens.
+    pub fn score_output(&self, reading: &str, left_context: &str, output: &str) -> io::Result<f64> {
+        self.score_output_on(&self.pool, reading, left_context, "", output)
+    }
+
+    fn score_output_on(
+        &self,
+        conn: &Arc<Mutex<Option<TcpStream>>>,
+        reading: &str,
+        left_context: &str,
+        prefix: &str,
+        output: &str,
+    ) -> io::Result<f64> {
+        let prompt = format!("{}{prefix}", build_zenz_prompt(reading, left_context));
+        let key = format!("{prompt}\u{1F}{output}");
+        if let Some(hit) = self
+            .score_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(hit);
+        }
+        let grammar = format!("root ::= \"{}\"", gbnf_escape(output));
+        // Byte-fallback tokens can split one kanji into several tokens; leave room for EOS.
+        let n_predict = (output.chars().count() * 3 + 2).clamp(8, 192);
+        let body = format!(
+            "{{\"prompt\":\"{}\",\"grammar\":\"{}\",\"n_predict\":{n_predict},\"temperature\":0.0,\"cache_prompt\":true,\"n_probs\":1}}",
+            json_escape(&prompt),
+            json_escape(&grammar),
+        );
+        let resp_body = http_post_json_keepalive(
+            conn,
+            &self.config.host,
+            self.config.port,
+            "/completion",
+            &body,
+            self.config.timeout,
+        )?;
+        let content = extract_json_string_field(&resp_body, "content").unwrap_or_default();
+        let steps = parse_completion_probabilities(&resp_body);
+        if content != output || !steps.last().is_some_and(|s| s.token.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("forced scoring did not reproduce {output:?} (got {content:?})"),
+            ));
+        }
+        let lp: f64 = steps.iter().map(|s| s.logprob).sum();
+        self.score_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, lp);
+        Ok(lp)
+    }
+
+    /// Score queries, up to [`SERVER_SLOTS`] at a time. Queries that share a prompt should
+    /// be adjacent so each slot reuses its cached prefix. `None` if any query fails.
+    pub fn score_batch(&self, queries: &[ScoreQuery]) -> Option<Vec<f64>> {
+        let workers = SERVER_SLOTS.min(queries.len());
+        if workers <= 1 {
+            return queries
+                .iter()
+                .map(|q| {
+                    self.score_output_on(
+                        &self.pool,
+                        &q.reading,
+                        &q.left_context,
+                        &q.prefix,
+                        &q.output,
+                    )
+                    .ok()
+                })
+                .collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Mutex<Vec<Option<f64>>> = Mutex::new(vec![None; queries.len()]);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let spare = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                    let conn = Arc::new(Mutex::new(spare));
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(q) = queries.get(i) else {
+                            break;
+                        };
+                        let lp = self
+                            .score_output_on(
+                                &conn,
+                                &q.reading,
+                                &q.left_context,
+                                &q.prefix,
+                                &q.output,
+                            )
+                            .ok();
+                        results.lock().unwrap_or_else(|e| e.into_inner())[i] = lp;
+                    }
+                    if let Some(stream) = conn.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        self.spare
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(stream);
+                    }
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .collect()
     }
 
     /// Most alternative spellings change just one word. Decode a local
@@ -802,6 +934,10 @@ impl NeuralReranker for ZenzClient {
         self.generate_nbest(reading, left_context).ok()
     }
 
+    fn score_outputs(&self, queries: &[ScoreQuery]) -> Option<Vec<f64>> {
+        self.score_batch(queries)
+    }
+
     fn live_draft(
         &self,
         reading: &str,
@@ -901,6 +1037,10 @@ impl NeuralReranker for CascadeZenz {
         self.accurate.generate_nbest(reading, left_context).ok()
     }
 
+    fn score_outputs(&self, queries: &[ScoreQuery]) -> Option<Vec<f64>> {
+        self.accurate.score_batch(queries)
+    }
+
     fn live_draft(
         &self,
         reading: &str,
@@ -986,6 +1126,22 @@ pub fn json_escape(s: &str) -> String {
             c if (c as u32) < 0x20 => {
                 out.push_str(&format!("\\u{:04X}", c as u32));
             }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a string for use inside a double-quoted GBNF literal.
+fn gbnf_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c => out.push(c),
         }
     }
@@ -1420,5 +1576,11 @@ mod tests {
         assert_eq!(steps[0].token, "橋");
         assert_eq!(steps[0].alts.len(), 2);
         assert_eq!(steps[0].alts[1].0, "箸");
+    }
+
+    #[test]
+    fn escapes_gbnf_literals() {
+        assert_eq!(gbnf_escape("漢字"), "漢字");
+        assert_eq!(gbnf_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
     }
 }

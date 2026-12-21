@@ -1,6 +1,6 @@
 //! Bounded model workers. Only the caller handles IME state and learning.
 use linuxime_core::{
-    Candidate, LearningMemory, NeuralReranker, ZenzClient, sanitize_neural_output,
+    Candidate, LearningMemory, NeuralReranker, ScoreQuery, ZenzClient, sanitize_neural_output,
 };
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
@@ -118,6 +118,12 @@ impl NeuralReranker for BackendReranker {
         let l = left.to_owned();
         self.accurate
             .run(self.deadline, move |c| c.generate_nbest(&r, &l).ok())
+    }
+
+    fn score_outputs(&self, queries: &[ScoreQuery]) -> Option<Vec<f64>> {
+        let queries = queries.to_vec();
+        self.accurate
+            .run(self.deadline, move |c| c.score_batch(&queries))
     }
 
     fn live_draft(&self, reading: &str, left: &str, memory: &LearningMemory) -> Option<String> {
