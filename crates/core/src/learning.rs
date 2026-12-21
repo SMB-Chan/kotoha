@@ -151,26 +151,35 @@ impl LearningMemory {
     /// Predictive completions from user commit history matching `reading_prefix`
     /// (excluding exact matches), ranked by frequency + recency.
     pub fn predict_completions(&self, reading_prefix: &str, limit: usize) -> Vec<String> {
+        self.predict_entries(reading_prefix, limit)
+            .into_iter()
+            .map(|(_, surface)| surface)
+            .collect()
+    }
+
+    /// Like [`Self::predict_completions`], but also returns each completion's full reading
+    /// as `(reading, surface)`.
+    pub fn predict_entries(&self, reading_prefix: &str, limit: usize) -> Vec<(String, String)> {
         if reading_prefix.chars().count() < 2 || limit == 0 {
             return Vec::new();
         }
-        let mut hits: Vec<(i32, &str)> = Vec::new();
+        let mut hits: Vec<(i32, &str, &str)> = Vec::new();
         for (reading, map) in &self.stats {
             if reading.len() > reading_prefix.len() && reading.starts_with(reading_prefix) {
                 for (surface, st) in map {
                     if st.commits > st.rejections {
                         let score = (st.commits as i32) * 100 + (st.last_tick.min(1000) as i32)
                             - (st.rejections as i32) * 200;
-                        hits.push((score, surface.as_str()));
+                        hits.push((score, reading.as_str(), surface.as_str()));
                     }
                 }
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut out = Vec::new();
-        for (_, s) in hits {
-            if !out.iter().any(|x| x == s) {
-                out.push(s.to_string());
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (_, reading, surface) in hits {
+            if !out.iter().any(|(_, s)| s == surface) {
+                out.push((reading.to_string(), surface.to_string()));
                 if out.len() >= limit {
                     break;
                 }

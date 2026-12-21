@@ -1,6 +1,7 @@
 # Kotoha（ことは / `linuxime`）
 
 変換精度を最優先にゼロから設計した、Linux / Windows 向け次世代ニューラル日本語 IME です。
+[Android 試作版（Pixel 8a 向け）](android/README.md) は、共通の Rust コア、Mozc OSS 辞書、端末内の Zenz 推論と任意の候補学習を使ってオフライン変換できます。
 
 * **Windows 11 / 10 ネイティブ TSF IME 版**: [windows/README.md](windows/README.md) を参照してください（`.\kotoha.cmd setup` → `.\kotoha.cmd install` → `.\kotoha.cmd start`）。
 * **GNOME 上部バーの `mozc` を `Kotoha (ことは)`（`言`）へ切り替える手順**:

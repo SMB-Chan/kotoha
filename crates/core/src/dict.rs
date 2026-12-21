@@ -237,6 +237,17 @@ fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
     Some(if neg { -val } else { val })
 }
 
+/// A borrowed view of one dictionary entry, from [`Dictionary::entries`].
+#[derive(Debug, Clone, Copy)]
+pub struct EntryRef<'a> {
+    pub reading: &'a str,
+    pub surface: &'a str,
+    pub pos: Pos,
+    pub left_id: u16,
+    pub right_id: u16,
+    pub cost: i32,
+}
+
 /// Memory-conscious prefix-indexed dictionary capable of holding the full
 /// Mozc OSS lexicon (~1.28M entries) comfortably in RAM, plus a dedicated
 /// reloadable user-dictionary layer that fuses directly with neural conversion.
@@ -718,6 +729,20 @@ impl Dictionary {
         self.common_prefix_visit_full(text, max_per_prefix, |r, s, pos, _l, _ri, cost| {
             f(r, s, pos, cost);
         });
+    }
+
+    /// Visit every base dictionary entry, in no particular order.
+    pub fn entries(&self) -> impl Iterator<Item = EntryRef<'_>> {
+        self.by_reading.iter().flat_map(|(reading, list)| {
+            list.iter().map(move |e| EntryRef {
+                reading,
+                surface: &e.surface,
+                pos: e.pos,
+                left_id: e.left_id,
+                right_id: e.right_id,
+                cost: e.cost,
+            })
+        })
     }
 
     /// Number of unique readings loaded.

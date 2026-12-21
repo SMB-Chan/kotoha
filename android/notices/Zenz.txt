@@ -1,0 +1,8 @@
+zenz-v3.2-small-gguf Q5_K_M by Miwa-Keita
+https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf
+zenz-v3.2-xsmall-gguf Q5_K_M by Miwa-Keita
+https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf
+Model license: Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+Modification: tokenizer.ggml.pre patched to "default" for llama.cpp compatibility.
+The modified model is distributed under the same CC BY-SA 4.0 license.

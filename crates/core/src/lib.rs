@@ -27,7 +27,7 @@ pub use context::ContextBuffer;
 pub use converter::{
     Candidate, ContextHintReranker, Converter, NeuralReranker, NoopReranker, Segment,
 };
-pub use dict::{ConnectionMatrix, DictEntry, Dictionary, Pos};
+pub use dict::{ConnectionMatrix, DictEntry, Dictionary, EntryRef, Pos};
 pub use kana::{
     ascii_to_fullwidth, hiragana_to_katakana, katakana_to_hiragana, to_halfwidth_katakana,
 };

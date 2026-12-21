@@ -1,0 +1,3 @@
+<input-method xmlns:android="http://schemas.android.com/apk/res/android" android:supportsSwitchingToNextInputMethod="true">
+    <subtype android:imeSubtypeLocale="ja_JP" android:languageTag="ja-JP" android:imeSubtypeMode="keyboard" android:isAsciiCapable="true"/>
+</input-method>

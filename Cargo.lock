@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "kotoha-android"
+version = "0.1.0"
+dependencies = [
+ "linuxime-core",
+]
+
+[[package]]
 name = "linuxime-core"
 version = "0.1.0"
 
