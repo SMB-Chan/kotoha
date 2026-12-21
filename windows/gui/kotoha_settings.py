@@ -112,8 +112,13 @@ def load_config() -> dict:
         "punctuation": "jp",
         "space_width": "half",
         "threads": 2,
-        "max_branches": 2,
-        "branch_margin": 2.2,
+        "max_branches": 3,
+        "branch_margin": 2.5,
+        "candidate_theme": "auto",
+        "candidate_font_size": 15,
+        "candidate_page_size": 9,
+        "show_candidate_footer": True,
+        "show_mode_indicator": True,
     }
     if not CONFIG_PATH.exists():
         return cfg
@@ -123,13 +128,21 @@ def load_config() -> dict:
             continue
         k, v = [p.strip() for p in line.split("=", 1)]
         v = v.strip("\"'")
-        if k in ("live_conversion", "shift_english_mode", "emoji_candidates"):
+        if k in (
+            "live_conversion",
+            "shift_english_mode",
+            "emoji_candidates",
+            "show_candidate_footer",
+            "show_mode_indicator",
+        ):
             cfg[k] = v.lower() == "true"
         elif k in ("punctuation", "punctuation_style"):
             cfg["punctuation"] = v.lower()
         elif k == "space_width":
             cfg["space_width"] = v.lower()
-        elif k in ("threads", "max_branches"):
+        elif k in ("candidate_theme", "ui_theme"):
+            cfg["candidate_theme"] = v.lower()
+        elif k in ("threads", "max_branches", "candidate_font_size", "candidate_page_size"):
             try:
                 cfg[k] = int(v)
             except ValueError:
@@ -154,6 +167,11 @@ def save_config(cfg: dict) -> None:
         f"threads = {int(cfg['threads'])}\n"
         f"max_branches = {int(cfg['max_branches'])}\n"
         f"branch_margin = {float(cfg['branch_margin']):.1f}\n"
+        f"candidate_theme = \"{cfg.get('candidate_theme', 'auto')}\"  # auto | light | dark\n"
+        f"candidate_font_size = {int(cfg.get('candidate_font_size', 15))}\n"
+        f"candidate_page_size = {int(cfg.get('candidate_page_size', 9))}\n"
+        f"show_candidate_footer = {str(cfg.get('show_candidate_footer', True)).lower()}\n"
+        f"show_mode_indicator = {str(cfg.get('show_mode_indicator', True)).lower()}\n"
     )
     CONFIG_PATH.write_text(text, encoding="utf-8")
 
@@ -344,16 +362,18 @@ class KotohaSettingsApp(tk.Tk):
         space = next(
             (code for label, code in self.space_map if label == self.var_space.get()), "half"
         )
-        self.cfg = {
-            "live_conversion": bool(self.var_live.get()),
-            "shift_english_mode": bool(self.var_shift_en.get()),
-            "emoji_candidates": bool(self.var_emoji.get()),
-            "punctuation": punct,
-            "space_width": space,
-            "threads": int(self.var_threads.get()),
-            "max_branches": int(self.var_branches.get()),
-            "branch_margin": float(self.var_margin.get()),
-        }
+        self.cfg.update(
+            {
+                "live_conversion": bool(self.var_live.get()),
+                "shift_english_mode": bool(self.var_shift_en.get()),
+                "emoji_candidates": bool(self.var_emoji.get()),
+                "punctuation": punct,
+                "space_width": space,
+                "threads": int(self.var_threads.get()),
+                "max_branches": int(self.var_branches.get()),
+                "branch_margin": float(self.var_margin.get()),
+            }
+        )
         save_config(self.cfg)
         resp = daemon_call({"op": "reload"})
         if resp and resp.get("ok"):

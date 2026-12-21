@@ -24,6 +24,8 @@ use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_core::PCWSTR;
 
+use crate::ui_config::{ThemeMode, UiAppearance};
+
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\kotoha-ime";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static LAST_AUTOSTART_SECS: AtomicI64 = AtomicI64::new(0);
@@ -95,20 +97,22 @@ pub fn maybe_autostart_daemon() {
         return;
     }
 
-    let Some(repo_dir) = read_hklm_kotoha_str("RepoDir") else {
-        return;
-    };
-    let daemon = [
-        repo_dir.join("target").join("release").join("linuxime-daemon.exe"),
-        repo_dir.join("linuxime-daemon.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.exists());
+    let mut candidates = Vec::new();
+    if let Some(inst) = read_hklm_kotoha_str("InstallDir") {
+        candidates.push((inst.join("linuxime-daemon.exe"), inst));
+    }
+    if let Some(repo_dir) = read_hklm_kotoha_str("RepoDir") {
+        candidates.push((
+            repo_dir.join("target").join("release").join("linuxime-daemon.exe"),
+            repo_dir.clone(),
+        ));
+        candidates.push((repo_dir.join("linuxime-daemon.exe"), repo_dir));
+    }
 
-    if let Some(exe) = daemon {
+    if let Some((exe, cwd)) = candidates.into_iter().find(|(p, _)| p.exists()) {
         debug_log(&format!("Auto-starting daemon: {}", exe.display()));
         let _ = Command::new(&exe)
-            .current_dir(&repo_dir)
+            .current_dir(&cwd)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -132,6 +136,22 @@ pub struct EngineResponse {
     pub commit: Option<String>,
     pub candidates: Vec<String>,
     pub selected: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonStatus {
+    pub ok: bool,
+    pub entries: usize,
+    pub corrections: usize,
+    pub learned_readings: usize,
+    pub sessions: usize,
+    pub direct: bool,
+    pub live: bool,
+    pub cascade: bool,
+    pub pid: u32,
+    pub config_rev: u64,
+    pub ui: UiAppearance,
+    pub has_ui_fields: bool,
 }
 
 pub struct DaemonClient {
@@ -333,9 +353,19 @@ impl DaemonClient {
         self.send_raw(&req).map(|r| parse_engine_response(&r))
     }
 
+    pub fn send_detailed_status(&mut self, session: &str) -> Option<DaemonStatus> {
+        let req = format!("{{\"session\":\"{}\",\"op\":\"status\"}}", escape_json(session));
+        self.send_raw(&req).map(|r| parse_daemon_status(&r))
+    }
+
     pub fn send_reload(&mut self, session: &str) -> Option<EngineResponse> {
         let req = format!("{{\"session\":\"{}\",\"op\":\"reload\"}}", escape_json(session));
         self.send_raw(&req).map(|r| parse_engine_response(&r))
+    }
+
+    pub fn send_reload_status(&mut self, session: &str) -> Option<DaemonStatus> {
+        let req = format!("{{\"session\":\"{}\",\"op\":\"reload\"}}", escape_json(session));
+        self.send_raw(&req).map(|r| parse_daemon_status(&r))
     }
 
     pub fn send_surrounding(
@@ -528,6 +558,46 @@ pub fn parse_engine_response(json: &str) -> EngineResponse {
         }
     }
     r
+}
+
+pub fn parse_daemon_status(json: &str) -> DaemonStatus {
+    let mut ui = UiAppearance::default();
+    let has_ui_fields = find_key_value_pos(json, "ui_theme").is_some()
+        || find_key_value_pos(json, "ui_font_size").is_some()
+        || find_key_value_pos(json, "ui_page_size").is_some();
+
+    if let Some(mut pos) = find_key_value_pos(json, "ui_theme") {
+        if let Some(s) = parse_json_string_at(json, &mut pos) {
+            ui.theme = ThemeMode::from_str_lossy(&s);
+        }
+    }
+    if find_key_value_pos(json, "ui_font_size").is_some() {
+        ui.font_size = (extract_i64(json, "ui_font_size", 15).clamp(11, 22)) as u32;
+    }
+    if find_key_value_pos(json, "ui_page_size").is_some() {
+        ui.page_size = (extract_i64(json, "ui_page_size", 9).clamp(5, 9)) as usize;
+    }
+    if find_key_value_pos(json, "ui_footer").is_some() {
+        ui.show_footer = extract_bool(json, "ui_footer", true);
+    }
+    if find_key_value_pos(json, "ui_mode_indicator").is_some() {
+        ui.show_mode_indicator = extract_bool(json, "ui_mode_indicator", true);
+    }
+
+    DaemonStatus {
+        ok: extract_bool(json, "ok", false),
+        entries: extract_i64(json, "entries", 0).max(0) as usize,
+        corrections: extract_i64(json, "corrections", 0).max(0) as usize,
+        learned_readings: extract_i64(json, "learned_readings", 0).max(0) as usize,
+        sessions: extract_i64(json, "sessions", 1).max(0) as usize,
+        direct: extract_bool(json, "direct", false),
+        live: extract_bool(json, "live", true),
+        cascade: extract_bool(json, "cascade", false),
+        pid: extract_i64(json, "pid", 0).max(0) as u32,
+        config_rev: extract_i64(json, "config_rev", 0).max(0) as u64,
+        ui,
+        has_ui_fields,
+    }
 }
 
 // Keep `c_void` imported if needed later; silence unused warning cleanly.

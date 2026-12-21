@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, POINT, RECT, WPARAM, LPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -42,10 +43,13 @@ use crate::guids::{
 };
 use crate::keymap::{KeyAction, LocalImeMirror, Modifiers, classify_key};
 use crate::langbar::{
-    KotohaLangBarButton, MENU_ID_DIRECT, MENU_ID_HIRAGANA, MENU_ID_RELOAD, MENU_ID_SETTINGS,
-    MENU_ID_TOGGLE_LIVE,
+    KotohaLangBarButton, MENU_ID_DIAGNOSTICS, MENU_ID_DIRECT, MENU_ID_HIRAGANA, MENU_ID_LEARNING,
+    MENU_ID_REGISTER_WORD, MENU_ID_RELOAD, MENU_ID_SETTINGS, MENU_ID_TOGGLE_LIVE,
+    MENU_ID_USER_DICT,
 };
-use crate::{dec_dll_ref, dll_hinstance, inc_dll_ref, launch_settings_gui};
+use crate::mode_indicator::{ModeBadge, ModeIndicatorWindow};
+use crate::ui_config::UiAppearance;
+use crate::{dec_dll_ref, dll_hinstance, inc_dll_ref, launch_settings_with_args};
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,7 +65,10 @@ struct ServiceInner {
     mirror: LocalImeMirror,
     last_caret_rect: RECT,
     candidate_win: Option<CandidateWindow>,
+    mode_hud: Option<ModeIndicatorWindow>,
     langbar_btn: Option<ComObject<KotohaLangBarButton>>,
+    ui_appearance: UiAppearance,
+    last_ui_sync: Instant,
 }
 
 #[implement(
@@ -114,7 +121,10 @@ impl KotohaTextService {
                     bottom: 224,
                 },
                 candidate_win: None,
+                mode_hud: None,
                 langbar_btn: None,
+                ui_appearance: UiAppearance::load_from_config_file(),
+                last_ui_sync: Instant::now() - Duration::from_secs(10),
             }),
         }
     }
@@ -247,14 +257,42 @@ impl KotohaTextService_Impl {
         }
     }
 
+    fn refresh_ui_appearance(&self, force: bool) {
+        let should_sync = {
+            let inner = self.inner.borrow();
+            force || inner.last_ui_sync.elapsed() >= Duration::from_secs(3)
+        };
+        if !should_sync {
+            return;
+        }
+        let status = {
+            let mut inner = self.inner.borrow_mut();
+            inner.last_ui_sync = Instant::now();
+            let sid = inner.session_id.clone();
+            inner.client.send_detailed_status(&sid)
+        };
+        if let Some(st) = status {
+            if st.ok {
+                let mut inner = self.inner.borrow_mut();
+                if st.has_ui_fields {
+                    inner.ui_appearance = st.ui;
+                } else {
+                    inner.ui_appearance = UiAppearance::load_from_config_file();
+                }
+            }
+        }
+    }
+
     fn apply_daemon_response(&self, context: Option<&ITfContext>, resp: &EngineResponse) {
         if !resp.ok {
             return;
         }
 
-        // Update local mirror + taskbar icon + TSF compartments.
-        let (tm, client_id, atoms, existing_comp, langbar) = {
+        // Update local mirror + taskbar icon + TSF compartments + detect mode transitions.
+        let (tm, client_id, atoms, existing_comp, langbar, mode_badge, appearance, hud_anchor) = {
             let mut inner = self.inner.borrow_mut();
+            let prev_direct = inner.mirror.direct;
+            let prev_live = inner.mirror.live;
             inner.mirror.direct = resp.direct;
             inner.mirror.live = resp.live;
             inner.mirror.has_preedit = !resp.preedit.is_empty();
@@ -264,14 +302,42 @@ impl KotohaTextService_Impl {
             } else if !resp.preedit.is_empty() {
                 inner.mirror.just_committed = false;
             }
+            let badge = if resp.direct != prev_direct {
+                Some(if resp.direct {
+                    ModeBadge::Direct
+                } else {
+                    ModeBadge::Hiragana
+                })
+            } else if resp.live != prev_live {
+                Some(if resp.live {
+                    ModeBadge::LiveOn
+                } else {
+                    ModeBadge::LiveOff
+                })
+            } else {
+                None
+            };
+            if let Some(rc) = fallback_caret_rect() {
+                inner.last_caret_rect = rc;
+            }
             (
                 inner.thread_mgr.clone(),
                 inner.client_id,
                 inner.atoms,
                 inner.composition.clone(),
                 inner.langbar_btn.clone(),
+                badge,
+                inner.ui_appearance,
+                inner.last_caret_rect,
             )
         };
+
+        if let Some(badge) = mode_badge {
+            let inner = self.inner.borrow();
+            if let Some(ref hud) = inner.mode_hud {
+                hud.show(badge, hud_anchor, appearance);
+            }
+        }
 
         if let Some(ref btn) = langbar {
             btn.set_state(resp.direct, resp.live);
@@ -304,6 +370,7 @@ impl KotohaTextService_Impl {
                         inner.last_caret_rect = rc;
                     }
                     let anchor = inner.last_caret_rect;
+                    let ui = inner.ui_appearance;
                     if let Some(ref win) = inner.candidate_win {
                         if candidates_for_cb.is_empty() {
                             win.hide();
@@ -313,6 +380,7 @@ impl KotohaTextService_Impl {
                                 selected_for_cb,
                                 live_for_cb,
                                 anchor,
+                                ui,
                             );
                         }
                     }
@@ -336,13 +404,24 @@ impl KotohaTextService_Impl {
 
     fn handle_langbar_action(&self, action_id: u32) {
         match action_id {
-            MENU_ID_SETTINGS => {
-                launch_settings_gui();
-            }
+            MENU_ID_SETTINGS => launch_settings_with_args(""),
+            MENU_ID_REGISTER_WORD => launch_settings_with_args("--register"),
+            MENU_ID_USER_DICT => launch_settings_with_args("--page dict"),
+            MENU_ID_LEARNING => launch_settings_with_args("--page learning"),
+            MENU_ID_DIAGNOSTICS => launch_settings_with_args("--page diagnostics"),
             MENU_ID_RELOAD => {
-                let mut inner = self.inner.borrow_mut();
-                let sid = inner.session_id.clone();
-                let _ = inner.client.send_reload(&sid);
+                let st = {
+                    let mut inner = self.inner.borrow_mut();
+                    let sid = inner.session_id.clone();
+                    inner.client.send_reload_status(&sid)
+                };
+                if let Some(st) = st {
+                    if st.ok && st.has_ui_fields {
+                        self.inner.borrow_mut().ui_appearance = st.ui;
+                    }
+                } else {
+                    self.inner.borrow_mut().ui_appearance = UiAppearance::load_from_config_file();
+                }
             }
             MENU_ID_HIRAGANA | MENU_ID_DIRECT | MENU_ID_TOGGLE_LIVE => {
                 let key = match action_id {
@@ -423,6 +502,7 @@ impl ITfTextInputProcessor_Impl for KotohaTextService_Impl {
         let (tm, client_id, cookie, langbar) = {
             let mut inner = self.inner.borrow_mut();
             inner.candidate_win = None;
+            inner.mode_hud = None;
             inner.focused_context = None;
             inner.client.close();
             (
@@ -537,7 +617,7 @@ impl ITfTextInputProcessorEx_Impl for KotohaTextService_Impl {
             }
         }
 
-        // 5. Create floating candidate popup window (bound back to `self`).
+        // 5. Create floating candidate popup window + transient mode HUD.
         let this_select: ComObject<KotohaTextService> = self.to_object();
         let this_scroll: ComObject<KotohaTextService> = self.to_object();
         let cand_win = CandidateWindow::create(
@@ -545,6 +625,7 @@ impl ITfTextInputProcessorEx_Impl for KotohaTextService_Impl {
             Rc::new(move |idx| this_select.handle_candidate_select(idx)),
             Rc::new(move |delta| this_scroll.handle_candidate_scroll(delta)),
         );
+        let mode_hud = ModeIndicatorWindow::create(dll_hinstance());
 
         // 6. Register Windows taskbar Input Mode indicator (`あ` / `A`).
         let this_lbi: ComObject<KotohaTextService> = self.to_object();
@@ -560,7 +641,7 @@ impl ITfTextInputProcessorEx_Impl for KotohaTextService_Impl {
             }
         }
 
-        // 7. Capture current focus context if already focused, and sync status from daemon.
+        // 7. Capture current focus context if already focused, and sync status + UI prefs from daemon.
         let initial_ctx = unsafe {
             tm.GetFocus()
                 .ok()
@@ -569,16 +650,21 @@ impl ITfTextInputProcessorEx_Impl for KotohaTextService_Impl {
         let status = {
             let mut inner = self.inner.borrow_mut();
             inner.candidate_win = cand_win;
+            inner.mode_hud = mode_hud;
             inner.langbar_btn = Some(btn.clone());
             inner.focused_context = initial_ctx;
+            inner.last_ui_sync = Instant::now();
             let sid = inner.session_id.clone();
-            inner.client.send_status(&sid)
+            inner.client.send_detailed_status(&sid)
         };
         if let Some(st) = status {
             if st.ok {
                 let mut inner = self.inner.borrow_mut();
                 inner.mirror.direct = st.direct;
                 inner.mirror.live = st.live;
+                if st.has_ui_fields {
+                    inner.ui_appearance = st.ui;
+                }
                 drop(inner);
                 btn.set_state(st.direct, st.live);
                 sync_compartments(tm, tid, st.direct);
@@ -611,6 +697,9 @@ impl ITfThreadMgrEventSink_Impl for KotohaTextService_Impl {
             self.reset_active_session();
         }
         self.inner.borrow_mut().focused_context = new_ctx;
+        if pdimfocus.is_some() {
+            self.refresh_ui_appearance(false);
+        }
         Ok(())
     }
 
@@ -633,6 +722,11 @@ impl ITfKeyEventSink_Impl for KotohaTextService_Impl {
             if let Some(ref win) = inner.candidate_win {
                 win.hide();
             }
+            if let Some(ref hud) = inner.mode_hud {
+                hud.hide();
+            }
+        } else {
+            self.refresh_ui_appearance(false);
         }
         Ok(())
     }

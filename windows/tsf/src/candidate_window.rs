@@ -1,8 +1,9 @@
 //! Modern Windows 11 floating candidate popup window (GDI double-buffered + DWM rounded corners).
 //!
 //! - Uses `WS_POPUP | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` so it never steals focus.
-//! - Auto-adapts to Windows 11 Dark / Light theme and per-monitor DPI.
-//! - Supports mouse click candidate selection and mouse wheel scrolling.
+//! - Adapts to user theme preference (`Auto` / `Light` / `Dark`), font size, page size, footer toggle,
+//!   and per-monitor DPI.
+//! - Supports mouse hover tracking (`WM_MOUSELEAVE`), click selection, and mouse wheel scrolling.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -17,11 +18,12 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DeleteDC, DeleteObject, DrawTextW, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     EndPaint, FF_SWISS, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HFONT, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, NULL_PEN, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, NULL_BRUSH, NULL_PEN,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, RoundRect, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
     GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassW, SW_HIDE,
@@ -31,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::PCWSTR;
 
-const PAGE_SIZE: usize = 9;
+use crate::ui_config::{UiAppearance, is_windows_apps_dark_theme};
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const CLASS_NAME: &str = "KotohaCandidateWindow";
 
 pub type CandidateSelectCallback = Rc<dyn Fn(usize)>;
@@ -41,7 +45,9 @@ struct Inner {
     candidates: Vec<String>,
     selected: usize,
     hovered: Option<usize>,
+    tracking_mouse: bool,
     live_mode: bool,
+    appearance: UiAppearance,
     row_height: i32,
     pad: i32,
     footer_height: i32,
@@ -57,6 +63,7 @@ pub struct CandidateWindow {
 struct ThemePalette {
     bg: u32,
     border: u32,
+    divider: u32,
     text: u32,
     muted: u32,
     sel_bg: u32,
@@ -70,52 +77,33 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 pub fn is_windows_dark_theme() -> bool {
-    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let value: Vec<u16> = "AppsUseLightTheme"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut data: u32 = 1;
-    let mut size: u32 = std::mem::size_of::<u32>() as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(value.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut data).cast::<c_void>()),
-            Some(&mut size),
-        )
-    };
-    ok.is_ok() && data == 0
+    is_windows_apps_dark_theme()
 }
 
-fn palette() -> ThemePalette {
-    if is_windows_dark_theme() {
+fn palette(appearance: UiAppearance) -> ThemePalette {
+    if appearance.is_dark() {
         ThemePalette {
-            bg: rgb(32, 32, 36),
-            border: rgb(68, 68, 76),
-            text: rgb(244, 244, 248),
-            muted: rgb(156, 160, 170),
-            sel_bg: rgb(48, 64, 92),
-            hover_bg: rgb(44, 46, 54),
-            accent: rgb(96, 180, 255),
-            footer_bg: rgb(26, 26, 30),
+            bg: rgb(30, 32, 36),
+            border: rgb(62, 70, 78),
+            divider: rgb(48, 54, 60),
+            text: rgb(244, 246, 248),
+            muted: rgb(150, 160, 170),
+            sel_bg: rgb(24, 64, 72),
+            hover_bg: rgb(42, 46, 54),
+            accent: rgb(52, 211, 153),
+            footer_bg: rgb(24, 26, 30),
         }
     } else {
         ThemePalette {
-            bg: rgb(252, 252, 254),
-            border: rgb(210, 214, 222),
-            text: rgb(24, 26, 30),
-            muted: rgb(110, 116, 128),
-            sel_bg: rgb(228, 240, 255),
-            hover_bg: rgb(242, 245, 250),
-            accent: rgb(0, 103, 192),
-            footer_bg: rgb(245, 246, 249),
+            bg: rgb(252, 253, 254),
+            border: rgb(206, 214, 222),
+            divider: rgb(228, 234, 240),
+            text: rgb(22, 26, 30),
+            muted: rgb(104, 114, 126),
+            sel_bg: rgb(226, 244, 241),
+            hover_bg: rgb(241, 246, 248),
+            accent: rgb(15, 118, 110),
+            footer_bg: rgb(245, 247, 250),
         }
     }
 }
@@ -182,7 +170,9 @@ impl CandidateWindow {
             candidates: Vec::new(),
             selected: 0,
             hovered: None,
+            tracking_mouse: false,
             live_mode: true,
+            appearance: UiAppearance::default(),
             row_height: 30,
             pad: 6,
             footer_height: 24,
@@ -204,20 +194,28 @@ impl CandidateWindow {
         selected: usize,
         live_mode: bool,
         anchor: RECT,
+        appearance: UiAppearance,
     ) {
         if candidates.is_empty() {
             self.hide();
             return;
         }
 
+        let page_size = appearance.page_size.clamp(5, 9);
+        let font_pt = appearance.font_size.clamp(11, 22) as f32;
+
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
-        let row_h = (30.0 * scale).round() as i32;
+        let row_h = ((font_pt * 2.0 + 2.0) * scale).round() as i32;
         let pad = (6.0 * scale).round() as i32;
-        let footer_h = (24.0 * scale).round() as i32;
+        let footer_h = if appearance.show_footer {
+            (25.0 * scale).round() as i32
+        } else {
+            0
+        };
 
-        let page_start = (selected / PAGE_SIZE) * PAGE_SIZE;
-        let page_count = candidates.len().saturating_sub(page_start).min(PAGE_SIZE);
+        let page_start = (selected / page_size) * page_size;
+        let page_count = candidates.len().saturating_sub(page_start).min(page_size);
 
         let max_chars = candidates[page_start..page_start + page_count]
             .iter()
@@ -229,8 +227,9 @@ impl CandidateWindow {
             .max()
             .unwrap_or(8);
 
-        let width = ((max_chars as f32 * 9.5 + 78.0) * scale)
-            .clamp(210.0 * scale, 520.0 * scale)
+        let char_px = font_pt * 0.66;
+        let width = ((max_chars as f32 * char_px + 84.0) * scale)
+            .clamp(220.0 * scale, 560.0 * scale)
             .round() as i32;
         let height = pad * 2 + (page_count as i32) * row_h + footer_h;
 
@@ -239,14 +238,16 @@ impl CandidateWindow {
             inner.candidates = candidates.to_vec();
             inner.selected = selected.min(candidates.len().saturating_sub(1));
             inner.hovered = None;
+            inner.tracking_mouse = false;
             inner.live_mode = live_mode;
+            inner.appearance = appearance;
             inner.row_height = row_h;
             inner.pad = pad;
             inner.footer_height = footer_h;
         }
 
         // Update DWM border color for current theme.
-        let pal = palette();
+        let pal = palette(appearance);
         unsafe {
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
@@ -341,13 +342,14 @@ fn hit_test_row(inner: &Inner, y: i32) -> Option<usize> {
     if y < inner.pad {
         return None;
     }
+    let page_size = inner.appearance.page_size.clamp(5, 9);
     let rel = (y - inner.pad) / inner.row_height.max(1);
     if rel < 0 {
         return None;
     }
-    let page_start = (inner.selected / PAGE_SIZE) * PAGE_SIZE;
+    let page_start = (inner.selected / page_size) * page_size;
     let idx = page_start + rel as usize;
-    if rel < PAGE_SIZE as i32 && idx < inner.candidates.len() {
+    if rel < page_size as i32 && idx < inner.candidates.len() {
         Some(idx)
     } else {
         None
@@ -370,9 +372,11 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
     let mem_bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
     let old_bmp = unsafe { SelectObject(mem_dc, mem_bmp) };
 
-    let pal = palette();
+    let pal = palette(inner.appearance);
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+    let font_pt = inner.appearance.font_size.clamp(11, 22) as f32;
+    let page_size = inner.appearance.page_size.clamp(5, 9);
 
     // Background + border
     let bg_brush = unsafe { CreateSolidBrush(COLORREF(pal.bg)) };
@@ -382,11 +386,11 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
     }
 
     let border_pen = unsafe { CreatePen(PS_SOLID, 1, COLORREF(pal.border)) };
-    let null_brush = unsafe { GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH) };
+    let null_brush = unsafe { GetStockObject(NULL_BRUSH) };
     let old_pen = unsafe { SelectObject(mem_dc, border_pen) };
     let old_brush = unsafe { SelectObject(mem_dc, null_brush) };
     unsafe {
-        let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, 0, 0, w, h);
+        let _ = Rectangle(mem_dc, 0, 0, w, h);
         SelectObject(mem_dc, old_pen);
         SelectObject(mem_dc, old_brush);
         let _ = DeleteObject(border_pen);
@@ -395,7 +399,7 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
     let font_face = to_wide_nul("Yu Gothic UI");
     let main_font: HFONT = unsafe {
         CreateFontW(
-            -((14.5 * scale).round() as i32),
+            -((font_pt * scale).round() as i32),
             0,
             0,
             0,
@@ -417,7 +421,7 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
             0,
             0,
             0,
-            400,
+            500,
             0,
             0,
             0,
@@ -434,8 +438,8 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
         SetBkMode(mem_dc, TRANSPARENT);
     }
 
-    let page_start = (inner.selected / PAGE_SIZE) * PAGE_SIZE;
-    let page_end = (page_start + PAGE_SIZE).min(inner.candidates.len());
+    let page_start = (inner.selected / page_size) * page_size;
+    let page_end = (page_start + page_size).min(inner.candidates.len());
     let num_col_w = (26.0 * scale).round() as i32;
     let radius = (6.0 * scale).round() as i32;
 
@@ -446,8 +450,9 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
         let is_hover = inner.hovered == Some(cand_idx);
 
         if is_sel || is_hover {
-            let row_brush: HBRUSH =
-                unsafe { CreateSolidBrush(COLORREF(if is_sel { pal.sel_bg } else { pal.hover_bg })) };
+            let row_brush: HBRUSH = unsafe {
+                CreateSolidBrush(COLORREF(if is_sel { pal.sel_bg } else { pal.hover_bg }))
+            };
             let null_p = unsafe { GetStockObject(NULL_PEN) };
             let ob = unsafe { SelectObject(mem_dc, row_brush) };
             let op = unsafe { SelectObject(mem_dc, null_p) };
@@ -481,16 +486,16 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
             }
         }
 
-        // Row number 1..9
+        // Row number 1..page_size
         let old_f = unsafe { SelectObject(mem_dc, small_font) };
         unsafe {
             SetTextColor(mem_dc, COLORREF(if is_sel { pal.accent } else { pal.muted }));
         }
         let mut num_w: Vec<u16> = format!("{}", row_idx + 1).encode_utf16().collect();
         let mut num_rc = RECT {
-            left: inner.pad + (8.0 * scale).round() as i32,
+            left: inner.pad + (10.0 * scale).round() as i32,
             top,
-            right: inner.pad + num_col_w,
+            right: inner.pad + num_col_w + (2.0 * scale).round() as i32,
             bottom,
         };
         unsafe {
@@ -509,7 +514,7 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
         }
         let mut cand_w: Vec<u16> = inner.candidates[cand_idx].encode_utf16().collect();
         let mut text_rc = RECT {
-            left: inner.pad + num_col_w + (4.0 * scale).round() as i32,
+            left: inner.pad + num_col_w + (6.0 * scale).round() as i32,
             top,
             right: w - inner.pad - (6.0 * scale).round() as i32,
             bottom,
@@ -525,57 +530,80 @@ unsafe fn paint_window(hwnd: HWND, inner: &Inner) {
         }
     }
 
-    // Footer bar
-    let footer_rc = RECT {
-        left: 1,
-        top: h - inner.footer_height,
-        right: w - 1,
-        bottom: h - 1,
-    };
-    let footer_brush = unsafe { CreateSolidBrush(COLORREF(pal.footer_bg)) };
-    unsafe {
-        FillRect(mem_dc, &footer_rc, footer_brush);
-        let _ = DeleteObject(footer_brush);
+    // Optional footer bar
+    if inner.footer_height > 0 {
+        let footer_rc = RECT {
+            left: 1,
+            top: h - inner.footer_height,
+            right: w - 1,
+            bottom: h - 1,
+        };
+        let footer_brush = unsafe { CreateSolidBrush(COLORREF(pal.footer_bg)) };
+        let div_brush = unsafe { CreateSolidBrush(COLORREF(pal.divider)) };
+        let div_rc = RECT {
+            left: 1,
+            top: footer_rc.top,
+            right: w - 1,
+            bottom: footer_rc.top + 1,
+        };
+        unsafe {
+            FillRect(mem_dc, &footer_rc, footer_brush);
+            FillRect(mem_dc, &div_rc, div_brush);
+            let _ = DeleteObject(footer_brush);
+            let _ = DeleteObject(div_brush);
+        }
+
+        let old_f = unsafe { SelectObject(mem_dc, small_font) };
+        unsafe {
+            SetTextColor(mem_dc, COLORREF(pal.muted));
+        }
+        let live_tag = if inner.live_mode {
+            "Kotoha  •  Live"
+        } else {
+            "Kotoha"
+        };
+        let mut left_w: Vec<u16> = live_tag.encode_utf16().collect();
+        let mut left_rc = RECT {
+            left: inner.pad + 4,
+            top: footer_rc.top + 1,
+            right: w / 2 + 28,
+            bottom: footer_rc.bottom,
+        };
+        unsafe {
+            DrawTextW(
+                mem_dc,
+                &mut left_w,
+                &mut left_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        let total = inner.candidates.len();
+        let pages = total.div_ceil(page_size);
+        let right_txt = if pages > 1 {
+            format!("{} / {}  ↕", inner.selected + 1, total)
+        } else {
+            format!("{} / {}", inner.selected + 1, total)
+        };
+        let mut right_w: Vec<u16> = right_txt.encode_utf16().collect();
+        let mut right_rc = RECT {
+            left: w / 2,
+            top: footer_rc.top + 1,
+            right: w - inner.pad - 4,
+            bottom: footer_rc.bottom,
+        };
+        unsafe {
+            DrawTextW(
+                mem_dc,
+                &mut right_w,
+                &mut right_rc,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(mem_dc, old_f);
+        }
     }
 
-    let old_f = unsafe { SelectObject(mem_dc, small_font) };
     unsafe {
-        SetTextColor(mem_dc, COLORREF(pal.muted));
-    }
-    let live_tag = if inner.live_mode { "Kotoha  •  Live" } else { "Kotoha" };
-    let mut left_w: Vec<u16> = live_tag.encode_utf16().collect();
-    let mut left_rc = RECT {
-        left: inner.pad + 4,
-        top: footer_rc.top,
-        right: w / 2 + 20,
-        bottom: footer_rc.bottom,
-    };
-    unsafe {
-        DrawTextW(
-            mem_dc,
-            &mut left_w,
-            &mut left_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-    }
-
-    let mut right_w: Vec<u16> = format!("{} / {}", inner.selected + 1, inner.candidates.len())
-        .encode_utf16()
-        .collect();
-    let mut right_rc = RECT {
-        left: w / 2,
-        top: footer_rc.top,
-        right: w - inner.pad - 4,
-        bottom: footer_rc.bottom,
-    };
-    unsafe {
-        DrawTextW(
-            mem_dc,
-            &mut right_w,
-            &mut right_rc,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(mem_dc, old_f);
         let _ = DeleteObject(main_font);
         let _ = DeleteObject(small_font);
         let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -609,10 +637,42 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut changed = false;
+            let mut start_track = false;
             if let Ok(mut inner) = state_ref.try_borrow_mut() {
+                if !inner.tracking_mouse {
+                    inner.tracking_mouse = true;
+                    start_track = true;
+                }
                 let hit = hit_test_row(&inner, y);
                 if hit != inner.hovered {
                     inner.hovered = hit;
+                    changed = true;
+                }
+            }
+            if start_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            let mut changed = false;
+            if let Ok(mut inner) = state_ref.try_borrow_mut() {
+                inner.tracking_mouse = false;
+                if inner.hovered.is_some() {
+                    inner.hovered = None;
                     changed = true;
                 }
             }

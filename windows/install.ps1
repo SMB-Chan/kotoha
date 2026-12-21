@@ -37,6 +37,28 @@ function Enable-KotohaUserTip {
     }
 }
 
+function New-KotohaStartMenuShortcuts {
+    param([string]$SettingsExePath)
+    if (-not $SettingsExePath -or -not (Test-Path $SettingsExePath)) { return }
+    try {
+        $menuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Kotoha"
+        New-Item -ItemType Directory -Force -Path $menuDir | Out-Null
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc1 = $wsh.CreateShortcut((Join-Path $menuDir "Kotoha 設定.lnk"))
+        $sc1.TargetPath = $SettingsExePath
+        $sc1.Description = "Kotoha (ことは) 日本語 IME の設定・ユーザー辞書・診断"
+        $sc1.Save()
+
+        $sc2 = $wsh.CreateShortcut((Join-Path $menuDir "Kotoha 単語登録.lnk"))
+        $sc2.TargetPath = $SettingsExePath
+        $sc2.Arguments = "--register"
+        $sc2.Description = "Kotoha ユーザー辞書へ単語をすばやく登録"
+        $sc2.Save()
+    } catch {
+        Write-Warning "Could not create Start Menu shortcuts: $_"
+    }
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
@@ -57,6 +79,13 @@ if (-not $isAdmin) {
     }
     $regDll = (Get-ItemProperty $clsidKey).'(default)'
     Enable-KotohaUserTip
+    $installedSettings = Join-Path $env:ProgramFiles "Kotoha\kotoha-settings.exe"
+    $devSettings = Join-Path $RepoDir "windows\target\release\kotoha-settings.exe"
+    if (Test-Path $installedSettings) {
+        New-KotohaStartMenuShortcuts -SettingsExePath $installedSettings
+    } elseif (Test-Path $devSettings) {
+        New-KotohaStartMenuShortcuts -SettingsExePath $devSettings
+    }
     Write-Host "Kotoha (ことは) TSF IME registered successfully!" -ForegroundColor Green
     Write-Host "  DLL: $regDll"
     Write-Host "  Switch IME with Win+Space -> Kotoha (ことは)"
@@ -89,13 +118,20 @@ if ($InPlace) {
         Copy-Item -Force $SrcDll $TargetDll
     }
 
-    # Also copy tray helper if built (stop running tray briefly if needed).
+    # Also copy tray helper and native Settings GUI if built.
     $TrayExe = Join-Path $RepoDir "windows\target\release\kotoha-tray.exe"
     if (Test-Path $TrayExe) {
         $dstTray = Join-Path $TargetDir "kotoha-tray.exe"
         Get-Process -Name "kotoha-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 150
         Copy-Item -Force $TrayExe $dstTray -ErrorAction SilentlyContinue
+    }
+    $SettingsExe = Join-Path $RepoDir "windows\target\release\kotoha-settings.exe"
+    if (Test-Path $SettingsExe) {
+        $dstSettings = Join-Path $TargetDir "kotoha-settings.exe"
+        Get-Process -Name "kotoha-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 120
+        Copy-Item -Force $SettingsExe $dstSettings -ErrorAction SilentlyContinue
     }
 }
 
@@ -114,6 +150,10 @@ if ($p.ExitCode -ne 0) {
 }
 
 Enable-KotohaUserTip
+$installedSettings = Join-Path $TargetDir "kotoha-settings.exe"
+if (Test-Path $installedSettings) {
+    New-KotohaStartMenuShortcuts -SettingsExePath $installedSettings
+}
 
 Write-Host ""
 Write-Host "Kotoha (ことは) TSF IME registered successfully!" -ForegroundColor Green

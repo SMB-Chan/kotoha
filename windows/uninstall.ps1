@@ -21,6 +21,10 @@ function Remove-KotohaUserTip {
             Write-Host "Removed Kotoha (ことは) from Windows input method list."
         }
     } catch {}
+    $menuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Kotoha"
+    if (Test-Path $menuDir) {
+        Remove-Item -Path $menuDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

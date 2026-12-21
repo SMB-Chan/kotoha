@@ -22,7 +22,7 @@ pub mod state;
 pub mod zenz;
 
 pub use align::{AlignmentScore, ReadingAligner};
-pub use config::{Config, PunctuationStyle, SpaceWidth};
+pub use config::{CandidateTheme, Config, PunctuationStyle, SpaceWidth};
 pub use context::ContextBuffer;
 pub use converter::{
     Candidate, ContextHintReranker, Converter, NeuralReranker, NoopReranker, ScoreQuery, Segment,

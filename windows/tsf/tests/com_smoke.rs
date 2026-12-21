@@ -9,7 +9,9 @@ use kotoha_tsf::guids::{
     CLSID_KOTOHA_TEXT_SERVICE, GUID_KOTOHA_ATTR_CONVERTED, GUID_KOTOHA_ATTR_INPUT,
     GUID_KOTOHA_ATTR_TARGET_CONVERTED,
 };
+use kotoha_tsf::client::parse_daemon_status;
 use kotoha_tsf::langbar::create_mode_icon;
+use kotoha_tsf::ui_config::{ThemeMode, create_kotoha_brand_icon};
 use kotoha_tsf::{DllCanUnloadNow, DllGetClassObject};
 use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::System::Com::IClassFactory;
@@ -117,4 +119,27 @@ fn generates_crisp_taskbar_mode_icons_for_hiragana_and_direct() {
         let _ = DestroyIcon(icon_ja);
         let _ = DestroyIcon(icon_en);
     }
+
+    let brand_on = create_kotoha_brand_icon(true).expect("create online Kotoha brand HICON");
+    let brand_off = create_kotoha_brand_icon(false).expect("create offline Kotoha brand HICON");
+    assert!(!brand_on.0.is_null());
+    assert!(!brand_off.0.is_null());
+    unsafe {
+        let _ = DestroyIcon(brand_on);
+        let _ = DestroyIcon(brand_off);
+    }
+
+    let st = parse_daemon_status(
+        r#"{"ok":true,"entries":1261881,"corrections":3,"learned_readings":12,"sessions":2,"direct":false,"live":true,"cascade":true,"pid":4242,"config_rev":4,"ui_theme":"dark","ui_font_size":17,"ui_page_size":7,"ui_footer":false,"ui_mode_indicator":true}"#,
+    );
+    assert!(st.ok);
+    assert_eq!(st.entries, 1_261_881);
+    assert_eq!(st.pid, 4242);
+    assert_eq!(st.config_rev, 4);
+    assert!(st.has_ui_fields);
+    assert_eq!(st.ui.theme, ThemeMode::Dark);
+    assert_eq!(st.ui.font_size, 17);
+    assert_eq!(st.ui.page_size, 7);
+    assert!(!st.ui.show_footer);
+    assert!(st.ui.show_mode_indicator);
 }

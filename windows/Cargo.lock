@@ -3,6 +3,24 @@
 version = 4
 
 [[package]]
+name = "kotoha-settings"
+version = "0.1.0"
+dependencies = [
+ "kotoha-tsf",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "kotoha-setup"
+version = "0.1.0"
+dependencies = [
+ "kotoha-tsf",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "kotoha-tray"
 version = "0.1.0"
 dependencies = [

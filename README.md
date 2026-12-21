@@ -3,7 +3,10 @@
 変換精度を最優先にゼロから設計した、Linux / Windows 向け次世代ニューラル日本語 IME です。
 [Android 試作版（Pixel 8a 向け）](android/README.md) は、共通の Rust コア、Mozc OSS 辞書、端末内の Zenz 推論と任意の候補学習を使ってオフライン変換できます。
 
-* **Windows 11 / 10 ネイティブ TSF IME 版**: [windows/README.md](windows/README.md) を参照してください（`.\kotoha.cmd setup` → `.\kotoha.cmd install` → `.\kotoha.cmd start`）。
+* **Windows 11 / 10 ネイティブ TSF IME 版（Git / Rust / Python 不要）**: [windows/README.md](windows/README.md) を参照してください。
+  - **ワンライナー導入**: `irm https://raw.githubusercontent.com/SMB-Chan/kotoha/main/windows/web-install.ps1 | iex`
+  - **GUI インストーラ**: [GitHub Releases](https://github.com/SMB-Chan/kotoha/releases/latest) の `KotohaSetup-x64-full.exe`（オフライン完全版）または `KotohaSetup-x64-online.exe`（軽量版）を実行
+  - **ソースから開発**: `.\kotoha.cmd setup` → `.\kotoha.cmd install` → `.\kotoha.cmd start`（配布ビルド: `.\kotoha.cmd package`）
 * **GNOME 上部バーの `mozc` を `Kotoha (ことは)`（`言`）へ切り替える手順**:
   ```bash
   sudo ./ibus/install_system.sh   # 初回のみ: /usr/share/ibus/component/kotoha.xml を登録

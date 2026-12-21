@@ -16,8 +16,10 @@ pub mod edit_session;
 pub mod guids;
 pub mod keymap;
 pub mod langbar;
+pub mod mode_indicator;
 pub mod register;
 pub mod text_service;
+pub mod ui_config;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -51,11 +53,9 @@ pub fn dec_dll_ref() {
     DLL_REF_COUNT.fetch_sub(1, Ordering::Relaxed);
 }
 
-pub fn launch_settings_gui() {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    // 1. Check registry InstallDir.
-    let sub: Vec<u16> = r"SOFTWARE\Kotoha\0".encode_utf16().collect();
-    let val: Vec<u16> = "InstallDir\0".encode_utf16().collect();
+fn read_hklm_kotoha_path(value_name: &str) -> Option<PathBuf> {
+    let sub: Vec<u16> = "SOFTWARE\\Kotoha\0".encode_utf16().collect();
+    let val: Vec<u16> = format!("{value_name}\0").encode_utf16().collect();
     let mut buf = vec![0u16; 512];
     let mut size = (buf.len() * 2) as u32;
     let ok = unsafe {
@@ -71,18 +71,37 @@ pub fn launch_settings_gui() {
     };
     if ok.is_ok() {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let dir = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-        candidates.push(dir.join("kotoha-settings.exe"));
-        candidates.push(dir.join("kotoha.ps1"));
-        if let Some(p) = dir.parent().and_then(|p| p.parent()) {
-            candidates.push(p.join("kotoha.ps1"));
+        if len > 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
         }
     }
+    None
+}
+
+pub fn launch_settings_gui() {
+    launch_settings_with_args("");
+}
+
+pub fn launch_settings_with_args(extra_args: &str) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. Check registry InstallDir and RepoDir.
+    if let Some(dir) = read_hklm_kotoha_path("InstallDir") {
+        candidates.push(dir.join("kotoha-settings.exe"));
+    }
+    if let Some(repo) = read_hklm_kotoha_path("RepoDir") {
+        candidates.push(repo.join("windows").join("target").join("release").join("kotoha-settings.exe"));
+        candidates.push(repo.join("windows").join("target").join("debug").join("kotoha-settings.exe"));
+        candidates.push(repo.join("kotoha-settings.exe"));
+        candidates.push(repo.join("windows").join("gui").join("kotoha_settings.py"));
+        candidates.push(repo.join("kotoha.ps1"));
+    }
+    // 2. Fallback relative to the loaded DLL path.
     if let Some(dir) = register::dll_path().parent() {
         candidates.push(dir.join("kotoha-settings.exe"));
-        candidates.push(dir.join("kotoha.ps1"));
         for anc in dir.ancestors().take(4) {
+            candidates.push(anc.join("windows").join("target").join("release").join("kotoha-settings.exe"));
             candidates.push(anc.join("windows").join("gui").join("kotoha_settings.py"));
+            candidates.push(anc.join("kotoha.ps1"));
         }
     }
 
@@ -97,10 +116,15 @@ pub fn launch_settings_gui() {
                 format!("\"{}\"\0", path.display()).encode_utf16().collect(),
             )
         } else if ext.eq_ignore_ascii_case("ps1") {
+            let suffix = if extra_args.is_empty() {
+                String::new()
+            } else {
+                format!(" {extra_args}")
+            };
             (
                 "powershell.exe\0".encode_utf16().collect(),
                 format!(
-                    "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" settings\0",
+                    "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\" settings{suffix}\0",
                     path.display()
                 )
                 .encode_utf16()
@@ -109,7 +133,7 @@ pub fn launch_settings_gui() {
         } else {
             (
                 format!("{}\0", path.display()).encode_utf16().collect(),
-                "\0".encode_utf16().collect(),
+                format!("{extra_args}\0").encode_utf16().collect(),
             )
         };
         let open_w: Vec<u16> = "open\0".encode_utf16().collect();

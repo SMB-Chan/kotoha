@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "tsf",
     "tray",
+    "settings",
+    "setup",
 ]
 
 [workspace.package]

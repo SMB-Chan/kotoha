@@ -17,6 +17,8 @@ $DaemonExe = Join-Path $RepoDir "target\release\linuxime-daemon.exe"
 $EvalExe = Join-Path $RepoDir "target\release\linuxime-eval.exe"
 $TsfDll = Join-Path $RepoDir "windows\target\release\kotoha_tsf.dll"
 $TrayExe = Join-Path $RepoDir "windows\target\release\kotoha-tray.exe"
+$SettingsExe = Join-Path $RepoDir "windows\target\release\kotoha-settings.exe"
+$SetupExe = Join-Path $RepoDir "windows\target\release\kotoha-setup.exe"
 $SettingsPy = Join-Path $RepoDir "windows\gui\kotoha_settings.py"
 $AppDataDir = Join-Path $env:APPDATA "kotoha"
 $LocalDataDir = Join-Path $env:LOCALAPPDATA "kotoha"
@@ -27,7 +29,8 @@ Kotoha (ことは) — Neural Japanese IME for Windows (Rust + TSF + Mozc + Zenz
 
 Usage:
   .\kotoha.cmd setup                     Download llama.cpp, Zenz v3.2 models, Mozc dict & build
-  .\kotoha.cmd build                     Build release binaries (daemon, eval, TSF DLL, tray)
+  .\kotoha.cmd build                     Build release binaries (daemon, eval, TSF DLL, tray, settings, setup)
+  .\kotoha.cmd package                   Build distributable KotohaSetup-x64-(full|online).exe & ZIP in dist/
   .\kotoha.cmd install                   Register Kotoha TSF IME with Windows (Admin / UAC)
   .\kotoha.cmd uninstall                 Unregister Kotoha TSF IME from Windows (Admin / UAC)
   .\kotoha.cmd start                     Start neural daemon + Windows system tray
@@ -36,7 +39,8 @@ Usage:
   .\kotoha.cmd status                    Show live daemon, dictionary, learning & session status
   .\kotoha.cmd doctor                    Run full Windows environment, TSF & latency diagnostics
   .\kotoha.cmd reload                    Hot-reload %APPDATA%\kotoha\config.toml & user_dict.tsv
-  .\kotoha.cmd settings                  Open Windows Settings, Dictionary & Diagnostics GUI
+  .\kotoha.cmd settings [--page <name>]  Open native Windows 11 Settings, Dictionary & Diagnostics GUI
+  .\kotoha.cmd register                  Open standalone Quick Word Registration dialog (単語登録)
   .\kotoha.cmd add <reading> <surface>   Add a word to user dictionary live
   .\kotoha.cmd import-dict <file.tsv>    Import Mozc / Google IME user dictionary TSV
   .\kotoha.cmd convert [--ctx <L>] <R>   One-shot neural conversion via running daemon
@@ -152,7 +156,23 @@ switch ($Command.ToLowerInvariant()) {
             Write-Host "  Eval:    $EvalExe"
             Write-Host "  TSF DLL: $TsfDll"
             Write-Host "  Tray:    $TrayExe"
+            Write-Host "  Settings:$SettingsExe"
+            Write-Host "  Setup:   $SetupExe"
         } finally { Pop-Location }
+    }
+    "package" {
+        $script = Join-Path $RepoDir "windows\package.ps1"
+        $splat = @{}
+        for ($i = 0; $i -lt $Rest.Count; $i++) {
+            switch ($Rest[$i].ToLowerInvariant()) {
+                { $_ -in "-skipbuild", "--skip-build" } { $splat["SkipBuild"] = $true }
+                { $_ -in "-includevulkan", "--include-vulkan" } { $splat["IncludeVulkan"] = $true }
+                { $_ -in "-version", "--version" } {
+                    if ($i + 1 -lt $Rest.Count) { $splat["Version"] = $Rest[$i + 1]; $i++ }
+                }
+            }
+        }
+        & $script @splat
     }
     "install" {
         $script = Join-Path $RepoDir "windows\install.ps1"
@@ -208,6 +228,8 @@ switch ($Command.ToLowerInvariant()) {
             @{ Name = "Eval binary"; Path = $EvalExe },
             @{ Name = "TSF IME DLL"; Path = $TsfDll },
             @{ Name = "Tray supervisor"; Path = $TrayExe },
+            @{ Name = "Settings GUI"; Path = $SettingsExe },
+            @{ Name = "Setup Installer"; Path = $SetupExe },
             @{ Name = "llama-server.exe"; Path = (Join-Path $RepoDir "bin\llama\llama-server.exe") },
             @{ Name = "zenz-v3.2-small GGUF"; Path = (Join-Path $RepoDir "models\zenz-v3.2-small-patched.gguf") },
             @{ Name = "zenz-v3.2-xsmall GGUF"; Path = (Join-Path $RepoDir "models\zenz-v3.2-xsmall-patched.gguf") },
@@ -248,11 +270,31 @@ switch ($Command.ToLowerInvariant()) {
         }
     }
     "settings" {
-        $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
-        if ($pyw) {
-            Start-Process -FilePath $pyw.Source -ArgumentList "`"$SettingsPy`"" | Out-Null
+        $installedSettings = Join-Path $env:ProgramFiles "Kotoha\kotoha-settings.exe"
+        $nativeExe = if (Test-Path $SettingsExe) { $SettingsExe } elseif (Test-Path $installedSettings) { $installedSettings } else { $null }
+        if ($nativeExe) {
+            if ($Rest.Count -gt 0) {
+                Start-Process -FilePath $nativeExe -ArgumentList $Rest | Out-Null
+            } else {
+                Start-Process -FilePath $nativeExe | Out-Null
+            }
         } else {
-            & python $SettingsPy
+            $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
+            if ($pyw) {
+                Start-Process -FilePath $pyw.Source -ArgumentList "`"$SettingsPy`"" | Out-Null
+            } else {
+                & python $SettingsPy
+            }
+        }
+    }
+    "register" {
+        $installedSettings = Join-Path $env:ProgramFiles "Kotoha\kotoha-settings.exe"
+        $nativeExe = if (Test-Path $SettingsExe) { $SettingsExe } elseif (Test-Path $installedSettings) { $installedSettings } else { $null }
+        if ($nativeExe) {
+            $regArgs = @("--register") + $Rest
+            Start-Process -FilePath $nativeExe -ArgumentList $regArgs | Out-Null
+        } else {
+            throw "kotoha-settings.exe not found. Run .\kotoha.cmd build first."
         }
     }
     "add" {

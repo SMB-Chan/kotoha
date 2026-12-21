@@ -32,6 +32,10 @@ pub const MENU_ID_DIRECT: u32 = 2;
 pub const MENU_ID_TOGGLE_LIVE: u32 = 3;
 pub const MENU_ID_RELOAD: u32 = 4;
 pub const MENU_ID_SETTINGS: u32 = 5;
+pub const MENU_ID_REGISTER_WORD: u32 = 6;
+pub const MENU_ID_USER_DICT: u32 = 7;
+pub const MENU_ID_LEARNING: u32 = 8;
+pub const MENU_ID_DIAGNOSTICS: u32 = 9;
 
 const SINK_COOKIE: u32 = 0x4B4F_5401;
 
@@ -297,8 +301,13 @@ impl ITfLangBarItemButton_Impl for KotohaLangBarButton_Impl {
             "ライブ変換 (Ctrl+L)",
         );
         add(0, TF_LBMENUF_SEPARATOR, "");
+        add(MENU_ID_REGISTER_WORD, 0, "単語登録...");
+        add(MENU_ID_USER_DICT, 0, "ユーザー辞書ツール...");
+        add(MENU_ID_LEARNING, 0, "学習・訂正履歴...");
+        add(MENU_ID_DIAGNOSTICS, 0, "変換テスト・診断...");
+        add(0, TF_LBMENUF_SEPARATOR, "");
+        add(MENU_ID_SETTINGS, 0, "Kotoha 設定 (プロパティ)...");
         add(MENU_ID_RELOAD, 0, "辞書・設定を再読み込み");
-        add(MENU_ID_SETTINGS, 0, "Kotoha 設定・辞書を開く...");
         Ok(())
     }
 

@@ -10,3 +10,5 @@ __pycache__/
 *.log
 /android/build/
 /android/*.jks
+/dist/
+/windows/winget/manifests/

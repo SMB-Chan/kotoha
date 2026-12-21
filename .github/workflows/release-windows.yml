@@ -1,0 +1,98 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            "${{ github.event.inputs.version }}"
+          }
+          if (-not $v) { $v = "0.1.0" }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build Windows release binaries (daemon, TSF, tray, settings, setup)
+        shell: pwsh
+        run: |
+          cargo build --release -p linuxime-daemon
+          cargo build --release --manifest-path windows/Cargo.toml --workspace
+
+      - name: Download llama.cpp, Zenz v3.2 models, and Mozc OSS dictionary (zero Python)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path bin/llama, models, data/external/mozc | Out-Null
+
+          # 1. llama.cpp b13555 Win64 CPU
+          curl.exe -sSL --fail --retry 3 -o "$env:TEMP\llama.zip" `
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13555/llama-b13555-bin-win-cpu-x64.zip"
+          tar.exe -xf "$env:TEMP\llama.zip" -C bin/llama
+
+          # 2. Zenz v3.2 small & xsmall GGUF patched natively via linuxime-daemon --patch-gguf
+          curl.exe -sSL --fail --retry 3 -o "$env:TEMP\zenz-small.gguf" `
+            "https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf"
+          .\target\release\linuxime-daemon.exe --patch-gguf "$env:TEMP\zenz-small.gguf" models\zenz-v3.2-small-patched.gguf default
+
+          curl.exe -sSL --fail --retry 3 -o "$env:TEMP\zenz-xsmall.gguf" `
+            "https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf/resolve/main/ggml-model-Q5_K_M.gguf"
+          .\target\release\linuxime-daemon.exe --patch-gguf "$env:TEMP\zenz-xsmall.gguf" models\zenz-v3.2-xsmall-patched.gguf default
+
+          # 3. Mozc OSS dictionary -> binary cache (.linuxime_dict.bin + .linuxime_conn.bin)
+          $base = "https://raw.githubusercontent.com/google/mozc/master/src/data/dictionary_oss"
+          foreach ($i in @("00","01","02","03","04","05","06","07","08","09")) {
+            curl.exe -sSL --fail --retry 3 -o "data/external/mozc/dictionary$i.txt" "$base/dictionary$i.txt"
+          }
+          curl.exe -sSL --fail --retry 3 -o "data/external/mozc/id.def" "$base/id.def"
+          curl.exe -sSL --fail --retry 3 -o "data/external/mozc/connection_single_column.txt" "$base/connection_single_column.txt"
+          .\target\release\linuxime-daemon.exe --build-cache --mozc data/external/mozc
+
+      - name: Package offline/online installers, ZIP archive & SHA256SUMS
+        shell: pwsh
+        run: |
+          .\windows\package.ps1 -SkipBuild -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotoha-windows-x64-${{ steps.ver.outputs.version }}
+          path: |
+            dist/KotohaSetup-x64-full.exe
+            dist/KotohaSetup-x64-online.exe
+            dist/KotohaSetup-x64-inno.exe
+            dist/kotoha-windows-x64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/KotohaSetup-x64-full.exe
+            dist/KotohaSetup-x64-online.exe
+            dist/KotohaSetup-x64-inno.exe
+            dist/kotoha-windows-x64.zip
+            dist/SHA256SUMS.txt

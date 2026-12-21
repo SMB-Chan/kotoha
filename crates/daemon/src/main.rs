@@ -25,6 +25,7 @@ use linuxime_core::{
     InputScriptMode, KeyEvent, LearningMemory, NeuralReranker, Pos, SpecialKey, ZenzServer,
 };
 
+mod gguf;
 mod inference;
 mod ipc;
 use inference::BackendReranker;
@@ -69,6 +70,7 @@ struct DaemonState {
     user_dict_path: PathBuf,
     config_path: PathBuf,
     is_cascade: bool,
+    config_rev: u64,
 }
 
 fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
@@ -207,7 +209,7 @@ fn dispatch(
         "ping" => ("{\"ok\":true,\"pong\":true}\n".to_string(), false),
         "status" => (
             format!(
-                "{{\"ok\":true,\"entries\":{},\"corrections\":{},\"learned_readings\":{},\"sessions\":{},\"active_session\":\"{}\",\"direct\":{},\"live\":{},\"cascade\":{}}}\n",
+                "{{\"ok\":true,\"entries\":{},\"corrections\":{},\"learned_readings\":{},\"sessions\":{},\"active_session\":\"{}\",\"direct\":{},\"live\":{},\"cascade\":{},\"pid\":{},\"config_rev\":{},\"ui_theme\":\"{}\",\"ui_font_size\":{},\"ui_page_size\":{},\"ui_footer\":{},\"ui_mode_indicator\":{}}}\n",
                 state.ime.converter.dict.entry_count(),
                 state.ime.memory.correction_count(),
                 state.ime.memory.stat_reading_count(),
@@ -215,7 +217,14 @@ fn dispatch(
                 json_escape(&state.sessions.active_id),
                 state.ime.script_mode() == InputScriptMode::Direct,
                 state.ime.live_conversion(),
-                state.is_cascade
+                state.is_cascade,
+                std::process::id(),
+                state.config_rev,
+                state.ime.config.candidate_theme.as_str(),
+                state.ime.config.candidate_font_size,
+                state.ime.config.candidate_page_size,
+                state.ime.config.show_candidate_footer,
+                state.ime.config.show_mode_indicator
             ),
             false,
         ),
@@ -227,6 +236,7 @@ fn dispatch(
                     reloaded_cfg = true;
                 }
             }
+            state.config_rev = state.config_rev.saturating_add(1);
             let added_words = if state.user_dict_path.exists() {
                 state
                     .ime
@@ -239,8 +249,14 @@ fn dispatch(
             };
             (
                 format!(
-                    "{{\"ok\":true,\"reloaded_config\":{reloaded_cfg},\"merged_user_words\":{added_words},\"live\":{}}}\n",
-                    state.ime.live_conversion()
+                    "{{\"ok\":true,\"reloaded_config\":{reloaded_cfg},\"merged_user_words\":{added_words},\"live\":{},\"config_rev\":{},\"ui_theme\":\"{}\",\"ui_font_size\":{},\"ui_page_size\":{},\"ui_footer\":{},\"ui_mode_indicator\":{}}}\n",
+                    state.ime.live_conversion(),
+                    state.config_rev,
+                    state.ime.config.candidate_theme.as_str(),
+                    state.ime.config.candidate_font_size,
+                    state.ime.config.candidate_page_size,
+                    state.ime.config.show_candidate_footer,
+                    state.ime.config.show_mode_indicator
                 ),
                 false,
             )
@@ -249,7 +265,7 @@ fn dispatch(
             let items: Vec<String> = state
                 .ime
                 .memory
-                .recent_corrections(64)
+                .recent_corrections(200)
                 .into_iter()
                 .map(|ev| {
                     format!(
@@ -306,6 +322,17 @@ fn dispatch(
         "add_word" => {
             let reading = extract_json_string_field(trimmed, "reading").unwrap_or_default();
             let surface = extract_json_string_field(trimmed, "surface").unwrap_or_default();
+            let pos_raw = extract_json_string_field(trimmed, "pos").unwrap_or_default();
+            let pos_label = if pos_raw.trim().is_empty() {
+                "noun".to_string()
+            } else {
+                pos_raw.trim().to_string()
+            };
+            let pos = if pos_label.eq_ignore_ascii_case("noun") {
+                Pos::Noun
+            } else {
+                Pos::from_label(&pos_label)
+            };
             if reading.is_empty() || surface.is_empty() {
                 (
                     "{\"ok\":false,\"error\":\"reading and surface required\"}\n".to_string(),
@@ -315,7 +342,7 @@ fn dispatch(
                 state.ime.converter.dict.insert_user_entry(DictEntry {
                     reading: reading.clone(),
                     surface: surface.clone(),
-                    pos: Pos::Noun,
+                    pos,
                     left_id: 1851,
                     right_id: 1851,
                     cost: 1500,
@@ -328,13 +355,14 @@ fn dispatch(
                     .append(true)
                     .open(&state.user_dict_path)
                 {
-                    let _ = writeln!(f, "{reading}\t{surface}\tnoun\t1500");
+                    let _ = writeln!(f, "{reading}\t{surface}\t{pos_label}\t1500");
                 }
                 (
                     format!(
-                        "{{\"ok\":true,\"added\":{{\"reading\":\"{}\",\"surface\":\"{}\"}}}}\n",
+                        "{{\"ok\":true,\"added\":{{\"reading\":\"{}\",\"surface\":\"{}\",\"pos\":\"{}\"}}}}\n",
                         json_escape(&reading),
-                        json_escape(&surface)
+                        json_escape(&surface),
+                        json_escape(&pos_label)
                     ),
                     false,
                 )
@@ -475,22 +503,53 @@ fn handle_client_thread(
     }
 }
 
+fn fallback_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("kotoha").join("cache");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(".cache/linuxime");
+        }
+    }
+    env::temp_dir().join("kotoha-cache")
+}
+
 fn load_dict_and_conn(
     mozc_dir: &Path,
     user_dict_path: &Path,
 ) -> (Dictionary, Option<Arc<ConnectionMatrix>>) {
     let dict_bin = mozc_dir.join(".linuxime_dict.bin");
+    let local_cache = fallback_cache_dir();
+    let local_dict_bin = local_cache.join(".linuxime_dict.bin");
     let mut dict = if dict_bin.exists() {
         Dictionary::load_bin(&dict_bin).unwrap_or_else(|_| {
             let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
                 .expect("failed to load Mozc OSS dictionary");
-            let _ = d.save_bin(&dict_bin);
+            if d.save_bin(&dict_bin).is_err() {
+                let _ = fs::create_dir_all(&local_cache);
+                let _ = d.save_bin(&local_dict_bin);
+            }
+            d
+        })
+    } else if local_dict_bin.exists() {
+        Dictionary::load_bin(&local_dict_bin).unwrap_or_else(|_| {
+            let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
+                .expect("failed to load Mozc OSS dictionary");
+            let _ = d.save_bin(&local_dict_bin);
             d
         })
     } else {
         let d = Dictionary::load_mozc_dir(mozc_dir, Some(80))
             .expect("failed to load Mozc OSS dictionary");
-        let _ = d.save_bin(&dict_bin);
+        if d.save_bin(&dict_bin).is_err() {
+            let _ = fs::create_dir_all(&local_cache);
+            let _ = d.save_bin(&local_dict_bin);
+        }
         d
     };
     if user_dict_path.exists() {
@@ -504,14 +563,23 @@ fn load_dict_and_conn(
     }
     let conn_path = mozc_dir.join("connection_single_column.txt");
     let conn_bin = mozc_dir.join(".linuxime_conn.bin");
+    let local_conn_bin = local_cache.join(".linuxime_conn.bin");
     let conn = if conn_bin.exists() {
         ConnectionMatrix::load_bin(&conn_bin)
             .ok()
             .or_else(|| ConnectionMatrix::load_mozc(&conn_path).ok())
             .map(Arc::new)
+    } else if local_conn_bin.exists() {
+        ConnectionMatrix::load_bin(&local_conn_bin)
+            .ok()
+            .or_else(|| ConnectionMatrix::load_mozc(&conn_path).ok())
+            .map(Arc::new)
     } else if conn_path.exists() {
         let m = ConnectionMatrix::load_mozc(&conn_path).expect("failed to load connection matrix");
-        let _ = m.save_bin(&conn_bin);
+        if m.save_bin(&conn_bin).is_err() {
+            let _ = fs::create_dir_all(&local_cache);
+            let _ = m.save_bin(&local_conn_bin);
+        }
         Some(Arc::new(m))
     } else {
         None
@@ -537,11 +605,29 @@ fn main() {
     let mut gpu_layers_override: Option<i32> = None;
     let mut live_override: Option<bool> = None;
     let mut disable_fast = false;
+    let mut build_cache_only = false;
 
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--patch-gguf") {
+        if args.len() < 4 {
+            eprintln!("Usage: linuxime-daemon --patch-gguf <src.gguf> <dst.gguf> [new_pre]");
+            std::process::exit(2);
+        }
+        let pre = args.get(4).map(String::as_str).unwrap_or("default");
+        if let Err(e) = gguf::patch_gguf_file(Path::new(&args[2]), Path::new(&args[3]), pre) {
+            eprintln!("[linuxime-daemon] Failed to patch GGUF: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--build-cache" => {
+                build_cache_only = true;
+                i += 1;
+            }
             "--socket" | "--pipe" if i + 1 < args.len() => {
                 endpoint = args[i + 1].clone();
                 i += 2;
@@ -613,6 +699,18 @@ fn main() {
     fast_model_path = ipc::resolve_asset_path(fast_model_path);
     llama_bin = ipc::resolve_asset_path(llama_bin);
     llama_lib = ipc::resolve_asset_path(llama_lib);
+
+    if build_cache_only {
+        let t0 = Instant::now();
+        let (dict, conn) = load_dict_and_conn(&mozc_dir, Path::new(""));
+        eprintln!(
+            "[linuxime-daemon] Built Mozc binary cache ({} entries, conn={}) in {:.2}s",
+            dict.entry_count(),
+            conn.is_some(),
+            t0.elapsed().as_secs_f64()
+        );
+        return;
+    }
 
     let mut config = if config_path.exists() {
         match Config::load(&config_path) {
@@ -724,6 +822,7 @@ fn main() {
         user_dict_path,
         config_path,
         is_cascade,
+        config_rev: 1,
     }));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 

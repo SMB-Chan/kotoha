@@ -9,8 +9,9 @@ Kotoha の高精度かな漢字変換コア（Rust + Mozc OSS 128万語辞書 + 
   └─ kotoha_tsf.dll (Rust COM / TSF Text Input Processor)
        ├─ インライン未確定表示 (ITfDisplayAttributeProvider: 点線・太下線文節フォーカス)
        ├─ 前後文脈取得 & Ctrl+R 再変換 (ITfRange / ReadSurroundingEditSession)
-       ├─ Windows 11 タスクバー入力モード表示 あ / A (ITfLangBarItemButton)
-       └─ Win11 角丸・ダークモード自動対応 候補ポップアップ (GDI + DWM)
+       ├─ Windows 11 タスクバー入力モード表示 あ / A (ITfLangBarItemButton + 単語登録/辞書/診断メニュー)
+       ├─ モード切替フローティング HUD (あ / A / ライブ変換 ON・OFF、フェードアウト対応)
+       └─ Win11 角丸・テーマ/フォントサイズ/候補数カスタム対応 候補ポップアップ (GDI + DWM)
             │
             │ Windows Named Pipe (\\.\pipe\kotoha-ime)
             │ ※ AppContainer (S-1-15-2-1) + LPAC (S-1-15-2-2) + Low Integrity ACL 対応
@@ -21,11 +22,35 @@ Kotoha の高精度かな漢字変換コア（Rust + Mozc OSS 128万語辞書 + 
        └─ Windows Job Object (終了時に llama-server.exe を確実に自動解放)
             │
             ▼
-     kotoha-tray.exe (システムトレイ常駐・デーモン監視・クイック操作)
-     windows/gui/kotoha_settings.py (設定・ユーザー辞書・学習履歴・診断GUI)
+     kotoha-tray.exe (ブランド「言」システムトレイ常駐・稼働監視・クイック操作)
+     kotoha-settings.exe (ネイティブ Win11 Fluent 設定・外観プレビュー・ユーザー辞書・学習履歴・単語登録・診断 GUI)
 ```
 
-## クイックスタート
+## 簡単インストール（Git / Rust / Python 不要）
+
+### 方法 1: PowerShell ワンライナー（推奨・コマンド 1 行）
+
+```powershell
+irm https://raw.githubusercontent.com/SMB-Chan/kotoha/main/windows/web-install.ps1 | iex
+```
+
+> GUI ウィザードで確認しながら導入したい場合: `$env:KOTOHA_GUI = "1"; irm https://raw.githubusercontent.com/SMB-Chan/kotoha/main/windows/web-install.ps1 | iex`
+>
+> ワンライナーでアンインストール: `irm https://raw.githubusercontent.com/SMB-Chan/kotoha/main/windows/web-uninstall.ps1 | iex`（Windows「設定 → アプリ」からもアンインストールできます）
+
+### 方法 2: ダブルクリック型 GUI インストーラ (`.exe`)
+
+[GitHub Releases](https://github.com/SMB-Chan/kotoha/releases/latest) からいずれかをダウンロードして実行するだけです：
+
+| インストーラ | サイズ目安 | 特徴 |
+| :--- | :---: | :--- |
+| **`KotohaSetup-x64-full.exe`** | 約 125 MB | **オフライン完全版**（バイナリ + `llama-server` + Zenz v3.2 + バイナリ化済み Mozc 辞書を全同梱。最速導入） |
+| **`KotohaSetup-x64-online.exe`** | 約 1 MB | **オンライン軽量版**（導入時に公式元からモデル・辞書を自動ダウンロード＆最適化） |
+| **`kotoha-windows-x64.zip`** | 約 124 MB | ポータブル／自動化向けアーカイブ |
+
+> サイレント導入（企業展開・Winget 向け）: `KotohaSetup-x64-full.exe --silent`（アンインストール: `"C:\Program Files\Kotoha\kotoha-uninstall.exe" --uninstall --silent`）
+
+## 開発者向けクイックスタート（ソースからビルド・パッケージ生成）
 
 ```powershell
 # 1. 初回セットアップ（llama.cpp Windows版・Zenz v3.2 GGUF・Mozc辞書・AJIMEE-Bench 取得＆ビルド）
@@ -38,7 +63,10 @@ Kotoha の高精度かな漢字変換コア（Rust + Mozc OSS 128万語辞書 + 
 # 3. ニューラル変換デーモン＆システムトレイを起動
 .\kotoha.cmd start
 
-# 4. Win+Space で「Kotoha (ことは)」へ切り替え！
+# 4. 配布用インストーラ一式 (dist/KotohaSetup-x64-full.exe, online.exe, ZIP) をローカル生成
+.\kotoha.cmd package
+
+# 5. Win+Space で「Kotoha (ことは)」へ切り替え！
 ```
 
 ### よく使うコマンド
@@ -46,7 +74,8 @@ Kotoha の高精度かな漢字変換コア（Rust + Mozc OSS 128万語辞書 + 
 ```powershell
 .\kotoha.cmd status                 # デーモン稼働状態・辞書語数・学習件数を確認
 .\kotoha.cmd doctor                 # 環境・TSF登録・実変換レイテンシを一括診断
-.\kotoha.cmd settings               # 設定・ユーザー辞書・学習履歴・変換テストGUIを開く
+.\kotoha.cmd settings               # ネイティブ Windows 11 設定・外観・辞書・学習・診断GUIを開く
+.\kotoha.cmd register               # 単語登録クイックダイアログを開く
 .\kotoha.cmd reload                 # %APPDATA%\kotoha\config.toml / user_dict.tsv を無停止反映
 .\kotoha.cmd add ぜんざい Zenzai     # ユーザー辞書へ即時追加
 .\kotoha.cmd convert --ctx かわを はしをわたる  # ワンショット変換テスト
