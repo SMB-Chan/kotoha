@@ -79,6 +79,18 @@ pub struct ZenzServer {
 }
 
 impl ZenzServer {
+    /// Platform-appropriate relative path to the bundled `llama-server` executable.
+    pub fn default_llama_bin() -> &'static str {
+        #[cfg(windows)]
+        {
+            "bin/llama/llama-server.exe"
+        }
+        #[cfg(not(windows))]
+        {
+            "bin/llama/llama-server"
+        }
+    }
+
     pub fn spawn(
         server_bin: impl AsRef<Path>,
         lib_dir: impl AsRef<Path>,
@@ -86,9 +98,52 @@ impl ZenzServer {
         port: u16,
         threads: usize,
     ) -> io::Result<Self> {
-        let mut child = Command::new(server_bin.as_ref())
-            .env("LD_LIBRARY_PATH", lib_dir.as_ref())
-            .arg("-m")
+        let gpu_layers = std::env::var("KOTOHA_GPU_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .or({
+                #[cfg(windows)]
+                {
+                    // On Windows, CPU AVX2 gives much lower p95 tail latency than Vulkan for
+                    // tiny 21MB/74MB Zenz models; override via KOTOHA_GPU_LAYERS or --gpu-layers.
+                    Some(0)
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            });
+        Self::spawn_with_gpu(server_bin, lib_dir, model_path, port, threads, gpu_layers)
+    }
+
+    pub fn spawn_with_gpu(
+        server_bin: impl AsRef<Path>,
+        lib_dir: impl AsRef<Path>,
+        model_path: impl AsRef<Path>,
+        port: u16,
+        threads: usize,
+        gpu_layers: Option<i32>,
+    ) -> io::Result<Self> {
+        let mut cmd = Command::new(server_bin.as_ref());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let existing = std::env::var_os("PATH").unwrap_or_default();
+            let mut new_path = lib_dir.as_ref().as_os_str().to_os_string();
+            if !existing.is_empty() {
+                new_path.push(";");
+                new_path.push(existing);
+            }
+            cmd.env("PATH", new_path);
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.env("LD_LIBRARY_PATH", lib_dir.as_ref());
+        }
+
+        cmd.arg("-m")
             .arg(model_path.as_ref())
             .arg("--host")
             .arg("127.0.0.1")
@@ -97,7 +152,21 @@ impl ZenzServer {
             .arg("-c")
             .arg("256")
             .arg("-t")
-            .arg(threads.to_string())
+            .arg(threads.to_string());
+        let effective_ngl = gpu_layers.or_else(|| {
+            #[cfg(windows)]
+            {
+                Some(0)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
+        if let Some(ngl) = effective_ngl {
+            cmd.arg("-ngl").arg(ngl.to_string());
+        }
+        let mut child = cmd
             .arg("--log-disable")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

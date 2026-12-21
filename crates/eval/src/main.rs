@@ -483,8 +483,14 @@ fn run_interactive(mozc_dir: &str, model_path: &str) {
     println!("Loading Mozc OSS dictionary from {mozc_dir}...");
     let (dict, conn) = load_mozc_with_conn(mozc_dir);
     println!("Starting local llama-server for {model_path}...");
-    let server = ZenzServer::spawn("bin/llama/llama-server", "bin/llama", model_path, 18089, 2)
-        .expect("failed to start llama-server");
+    let server = ZenzServer::spawn(
+        ZenzServer::default_llama_bin(),
+        "bin/llama",
+        model_path,
+        18089,
+        2,
+    )
+    .expect("failed to start llama-server");
     let mut conv = Converter::new(dict, server.client());
     if let Some(m) = conn {
         conv = conv.with_connection_matrix(m);
@@ -589,8 +595,14 @@ fn main() {
 
         let cases = load_ajimee_json(ajimee_path);
         let (dict, conn) = load_mozc_with_conn(mozc_dir);
-        let server = ZenzServer::spawn("bin/llama/llama-server", "bin/llama", model_path, 18089, 2)
-            .expect("failed to start llama-server");
+        let server = ZenzServer::spawn(
+            ZenzServer::default_llama_bin(),
+            "bin/llama",
+            model_path,
+            18089,
+            2,
+        )
+        .expect("failed to start llama-server");
         let client = server.client().with_branching(branches, margin);
         let mut conv = Converter::new(dict, client);
         if let Some(m) = conn {
@@ -705,8 +717,14 @@ fn main() {
         );
 
         println!("Starting local llama-server for {model_path}...");
-        let server = ZenzServer::spawn("bin/llama/llama-server", "bin/llama", model_path, 18089, 2)
-            .expect("failed to start llama-server");
+        let server = ZenzServer::spawn(
+            ZenzServer::default_llama_bin(),
+            "bin/llama",
+            model_path,
+            18089,
+            2,
+        )
+        .expect("failed to start llama-server");
         let greedy_client = server.client().with_branching(0, 0.0);
         let mut hybrid_greedy = Converter::new(dict.clone(), greedy_client);
         if let Some(ref m) = conn {

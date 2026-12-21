@@ -1,9 +1,9 @@
-//! `linuxime-daemon` — Multi-client concurrent Unix domain socket IME engine server.
+//! `linuxime-daemon` — Multi-client concurrent IPC IME engine server.
 //!
 //! Architecture:
-//! - Spawns one thread per Unix socket client (`linuxime_ibus.py`, `status.sh`, `add_word.sh`,
-//!   `reload.sh`, `stop.sh`) sharing a single `Arc<Mutex<DaemonState>>` so persistent IBus
-//!   connections never block CLI utilities or concurrent app windows.
+//! - Spawns one thread per IPC client (Unix domain socket on Linux; AppContainer-accessible
+//!   Named Pipe `\\.\pipe\kotoha-ime` on Windows) sharing a single `Arc<Mutex<DaemonState>>`
+//!   so persistent IME connections never block CLI utilities or concurrent app windows.
 //! - Dual-model cascade (`zenz-v3.2-xsmall` for live drafts + `zenz-v3.2-small` for Space/commit).
 //! - Fast binary cache (`LIMEDIC1` / `LIMECONN`, ~0.30s load for 1.26M entries + 7.13M costs).
 //! - Per-window session isolation (`Direct`/`Hiragana` mode + `ContextBuffer`) with zero RAM copy.
@@ -13,7 +13,6 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +26,9 @@ use linuxime_core::{
 };
 
 mod inference;
+mod ipc;
 use inference::BackendReranker;
+use ipc::{IpcListener, IpcStream};
 
 struct SessionManager {
     active_id: String,
@@ -68,38 +69,6 @@ struct DaemonState {
     user_dict_path: PathBuf,
     config_path: PathBuf,
     is_cascade: bool,
-}
-
-fn default_socket_path() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(xdg).join("linuxime.sock")
-    } else {
-        PathBuf::from("/tmp/linuxime.sock")
-    }
-}
-
-fn default_memory_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".local/share/linuxime/memory.tsv")
-    } else {
-        PathBuf::from("memory.tsv")
-    }
-}
-
-fn default_user_dict_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".config/linuxime/user_dict.tsv")
-    } else {
-        PathBuf::from("user_dict.tsv")
-    }
-}
-
-fn default_config_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".config/linuxime/config.toml")
-    } else {
-        PathBuf::from("config.toml")
-    }
 }
 
 fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
@@ -463,29 +432,34 @@ fn dispatch(
 }
 
 fn handle_client_thread(
-    stream: UnixStream,
+    stream: IpcStream,
     shared: Arc<Mutex<DaemonState>>,
     shutdown_flag: Arc<AtomicBool>,
-    socket_path: PathBuf,
+    endpoint: String,
 ) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
 
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let (resp, should_shutdown) = process_request_line(trimmed, &shared, &shutdown_flag);
+        let writer = reader.get_mut();
         if writer.write_all(resp.as_bytes()).is_err() || writer.flush().is_err() {
             break;
         }
         if should_shutdown {
             // Wake main accept() loop immediately.
-            let _ = UnixStream::connect(&socket_path);
+            ipc::wake_listener(&endpoint);
             break;
         }
     }
@@ -536,18 +510,21 @@ fn load_dict_and_conn(
 }
 
 fn main() {
-    let mut socket_path = default_socket_path();
-    let mut memory_path = default_memory_path();
-    let mut user_dict_path = default_user_dict_path();
-    let mut config_path = default_config_path();
+    ipc::setup_process_job();
+
+    let mut endpoint = ipc::default_endpoint();
+    let mut memory_path = ipc::default_memory_path();
+    let mut user_dict_path = ipc::default_user_dict_path();
+    let mut config_path = ipc::default_config_path();
     let mut mozc_dir = PathBuf::from("data/external/mozc");
     let mut model_path = PathBuf::from("models/zenz-v3.2-small-patched.gguf");
     let mut fast_model_path = PathBuf::from("models/zenz-v3.2-xsmall-patched.gguf");
-    let mut llama_bin = PathBuf::from("bin/llama/llama-server");
+    let mut llama_bin = PathBuf::from(ZenzServer::default_llama_bin());
     let mut llama_lib = PathBuf::from("bin/llama");
     let mut port: u16 = 18089;
     let mut fast_port: u16 = 18090;
     let mut threads_override: Option<usize> = None;
+    let mut gpu_layers_override: Option<i32> = None;
     let mut live_override: Option<bool> = None;
     let mut disable_fast = false;
 
@@ -555,8 +532,8 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--socket" if i + 1 < args.len() => {
-                socket_path = PathBuf::from(&args[i + 1]);
+            "--socket" | "--pipe" if i + 1 < args.len() => {
+                endpoint = args[i + 1].clone();
                 i += 2;
             }
             "--memory" if i + 1 < args.len() => {
@@ -603,6 +580,10 @@ fn main() {
                 threads_override = args[i + 1].parse().ok();
                 i += 2;
             }
+            "--gpu-layers" | "-ngl" if i + 1 < args.len() => {
+                gpu_layers_override = args[i + 1].parse().ok();
+                i += 2;
+            }
             "--no-live" => {
                 live_override = Some(false);
                 i += 1;
@@ -616,6 +597,12 @@ fn main() {
             }
         }
     }
+
+    mozc_dir = ipc::resolve_asset_path(mozc_dir);
+    model_path = ipc::resolve_asset_path(model_path);
+    fast_model_path = ipc::resolve_asset_path(fast_model_path);
+    llama_bin = ipc::resolve_asset_path(llama_bin);
+    llama_lib = ipc::resolve_asset_path(llama_lib);
 
     let mut config = if config_path.exists() {
         match Config::load(&config_path) {
@@ -642,6 +629,11 @@ fn main() {
     }
     let threads = config.threads;
     let live_default = config.live_conversion;
+    let gpu_layers = gpu_layers_override.or_else(|| {
+        env::var("KOTOHA_GPU_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+    });
 
     let t0 = Instant::now();
     let (dict, conn) = load_dict_and_conn(&mozc_dir, &user_dict_path);
@@ -651,8 +643,15 @@ fn main() {
         t0.elapsed().as_secs_f64()
     );
 
-    let mut main_server = ZenzServer::spawn(&llama_bin, &llama_lib, &model_path, port, threads)
-        .expect("failed to start main llama-server");
+    let mut main_server = ZenzServer::spawn_with_gpu(
+        &llama_bin,
+        &llama_lib,
+        &model_path,
+        port,
+        threads,
+        gpu_layers,
+    )
+    .expect("failed to start main llama-server");
     eprintln!(
         "[linuxime-daemon] Main model ({}) ready on port {port} (threads={threads})",
         model_path.display()
@@ -664,9 +663,15 @@ fn main() {
         .with_branching(config.max_branches, config.branch_margin);
 
     let (_fast_guard, backend, is_cascade) = if !disable_fast && fast_model_path.exists() {
-        let mut fast_server =
-            ZenzServer::spawn(&llama_bin, &llama_lib, &fast_model_path, fast_port, threads)
-                .expect("failed to start fast llama-server");
+        let mut fast_server = ZenzServer::spawn_with_gpu(
+            &llama_bin,
+            &llama_lib,
+            &fast_model_path,
+            fast_port,
+            threads,
+            gpu_layers,
+        )
+        .expect("failed to start fast llama-server");
         eprintln!(
             "[linuxime-daemon] Fast live-draft model ({}) ready on port {fast_port} (CascadeZenz enabled)",
             fast_model_path.display()
@@ -697,14 +702,9 @@ fn main() {
         }
     }
 
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
-    }
-    let listener = UnixListener::bind(&socket_path).expect("failed to bind Unix socket");
-    let _ = listener.set_nonblocking(false);
+    let listener = IpcListener::bind(&endpoint).expect("failed to bind IPC listener");
     eprintln!(
-        "[linuxime-daemon] Listening on {} (multi-client, live_conversion={live_default})",
-        socket_path.display()
+        "[linuxime-daemon] Listening on {endpoint} (multi-client, live_conversion={live_default})"
     );
 
     let shared = Arc::new(Mutex::new(DaemonState {
@@ -717,19 +717,19 @@ fn main() {
     }));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
-    for stream in listener.incoming() {
+    loop {
         if shutdown_flag.load(Ordering::SeqCst) {
             break;
         }
-        match stream {
+        match listener.accept() {
             Ok(s) => {
                 if shutdown_flag.load(Ordering::SeqCst) {
                     break;
                 }
                 let shared_c = Arc::clone(&shared);
                 let flag_c = Arc::clone(&shutdown_flag);
-                let sock_c = socket_path.clone();
-                thread::spawn(move || handle_client_thread(s, shared_c, flag_c, sock_c));
+                let ep_c = endpoint.clone();
+                thread::spawn(move || handle_client_thread(s, shared_c, flag_c, ep_c));
             }
             Err(e) => {
                 eprintln!("[linuxime-daemon] Accept error: {e}");
@@ -738,7 +738,7 @@ fn main() {
         }
     }
 
-    let _ = fs::remove_file(&socket_path);
+    listener.cleanup();
     eprintln!("[linuxime-daemon] Shutdown complete.");
 }
 

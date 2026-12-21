@@ -22,3 +22,20 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror fcitx5/tests/test_daemon_client.cpp -o /tmp/test_linuxime_cpp
           /tmp/test_linuxime_cpp
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust core, daemon & eval tests and release build
+        run: |
+          cargo test --workspace
+          cargo build --release --workspace
+      - name: Windows TSF IME DLL & Tray tests and release build
+        run: |
+          cargo test --manifest-path windows/Cargo.toml --workspace
+          cargo build --release --manifest-path windows/Cargo.toml --workspace
+      - name: Windows Python GUI & script syntax check
+        run: |
+          python -m py_compile windows/gui/kotoha_settings.py scripts/patch_zenz_gguf.py

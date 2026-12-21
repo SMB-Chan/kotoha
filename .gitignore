@@ -1,4 +1,5 @@
 /target/
+/windows/target/
 /bin/
 /models/
 /data/external/
@@ -6,3 +7,4 @@
 __pycache__/
 *.pyc
 *.bin
+*.log

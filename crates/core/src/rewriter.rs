@@ -103,7 +103,56 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// Detect local UTC offset (Win32 `GetTimeZoneInformation` on Windows, `/etc/localtime` on Unix).
+#[cfg(windows)]
+fn detect_local_utc_offset_secs() -> Option<i64> {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTime,
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+
+    let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
+    // SAFETY: `tzi` is a properly aligned writable buffer of `TimeZoneInformation`.
+    let id = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
+    if id == 0xFFFF_FFFF {
+        return None;
+    }
+    // SAFETY: `GetTimeZoneInformation` initialized `tzi` on non-error return.
+    let tzi = unsafe { tzi.assume_init() };
+    let total_bias_mins: i64 = match id {
+        1 => i64::from(tzi.bias) + i64::from(tzi.standard_bias),
+        2 => i64::from(tzi.bias) + i64::from(tzi.daylight_bias),
+        _ => i64::from(tzi.bias),
+    };
+    // Win32 Bias satisfies UTC = local + Bias, so local UTC offset is -Bias.
+    Some(-total_bias_mins * 60)
+}
+
 /// Detect local UTC offset from POSIX `TZ` env or `/etc/localtime` TZif footer (zero deps).
+#[cfg(not(windows))]
 fn detect_local_utc_offset_secs() -> Option<i64> {
     if let Ok(bytes) = std::fs::read("/etc/localtime") {
         // TZif v2/v3 ends with `\n<POSIX-TZ>\n`, e.g. `JST-9` (sign inverted in POSIX).
@@ -120,6 +169,7 @@ fn detect_local_utc_offset_secs() -> Option<i64> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_posix_tz_offset(posix: &str) -> Option<i64> {
     // e.g. "JST-9", "UTC0", "PST8PDT,..."
     let rest = posix.trim_start_matches(|c: char| c.is_ascii_alphabetic());
@@ -502,5 +552,12 @@ mod tests {
     fn parses_posix_jst_offset() {
         assert_eq!(parse_posix_tz_offset("JST-9"), Some(9 * 3600));
         assert_eq!(parse_posix_tz_offset("UTC0"), Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_local_utc_offset() {
+        let off = detect_local_utc_offset_secs().expect("Win32 GetTimeZoneInformation offset");
+        assert!((-12 * 3600..=14 * 3600).contains(&off));
     }
 }
